@@ -903,7 +903,15 @@ class ModelClient:
         deciding whether to run the reasoning-then-fast relay for this
         turn, or just use the fast model like a simple hybrid turn would).
         """
-        if self.routing_mode.strip().lower() not in {"hybrid", "relay"}:
+        mode = self.routing_mode.strip().lower()
+        if mode not in {"hybrid", "relay"}:
+            self.last_routed_model = self.model_name
+            return self.model_name
+
+        # Routing only makes sense when there is something to route between.
+        # With neither fast_model nor reasoning_model set, model_name is the
+        # only model there is - use it instead of handing a backend "".
+        if not self.fast_model.strip() and not self.reasoning_model.strip():
             self.last_routed_model = self.model_name
             return self.model_name
 
@@ -1075,6 +1083,29 @@ class ModelClient:
             timeout=self.timeout,
             reasoning=self.reasoning,
         )
+
+    def select_model(self, model_name: str) -> None:
+        """Switch to ``model_name`` as the model that actually answers.
+
+        Setting ``model_name`` alone is not enough. Under ``hybrid``/``relay``
+        routing, :meth:`_route_model` picks between ``fast_model`` and
+        ``reasoning_model`` and never consults ``model_name`` - so a bare
+        assignment would leave every turn going to whatever those two named,
+        and switching to an Ollama or DeepSeek model would silently do
+        nothing.
+
+        An explicit selection therefore collapses routing to ``single``: the
+        user named one model, so one model is what runs. Choosing a model and
+        having a different one answer is worse than ignoring the routing
+        preference.
+        """
+        chosen = (model_name or "").strip()
+        if not chosen:
+            return
+        self.model_name = chosen
+        if self.routing_mode.strip().lower() in {"hybrid", "relay"}:
+            self.routing_mode = "single"
+        self.last_routed_model = chosen
 
     def chat(
         self,

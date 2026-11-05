@@ -1471,6 +1471,13 @@ def main(
         fast_model=cfg.fast_model,
         reasoning_model=cfg.reasoning_model,
     )
+    # `--model` names one model, so one model must run. Without this, relay
+    # routing would keep answering with the configured fast_model and the
+    # flag would appear to do nothing.
+    if model:
+        model_client.select_model(model)
+        cfg.model_name = model_client.model_name
+        cfg.routing_mode = model_client.routing_mode
     skill_registry = SkillRegistry(cfg.skills_root)
     memory_path = cfg.memory_path or (cfg.project_root / ".agent_memory.json")
     agent_memory = AgentMemory.load(memory_path, max_lessons=cfg.memory_max_lessons)
@@ -1539,15 +1546,12 @@ def main(
                 agent.require_approval = bool(data.get("require_approval", False))
                 stored_model = str(data.get("model_name") or "").strip()
                 if stored_model and not model:
-                    cfg.model_name = stored_model
-                    model_client = ModelClient(
-                        model_name=stored_model,
-                        timeout=cfg.request_timeout,
-                        reasoning=cfg.reasoning_enabled,
-                        routing_mode=cfg.routing_mode,
-                        fast_model=cfg.fast_model,
-                        reasoning_model=cfg.reasoning_model,
-                    )
+                    # Same collapse as set_active_model: a restored session
+                    # must resume on the model it was using, not on whatever
+                    # config.yaml's relay routing prefers today.
+                    model_client.select_model(stored_model)
+                    cfg.model_name = model_client.model_name
+                    cfg.routing_mode = model_client.routing_mode
                     agent.model = model_client
                 console.print(
                     f"[green]Resumed conversation[/green] {current_session_title} "
@@ -1577,16 +1581,18 @@ def main(
         )
 
     def set_active_model(model_name: str) -> None:
+        """Switch models in the live session.
+
+        Rebuilding the client with ``routing_mode``/``fast_model`` copied
+        straight from config is what broke model switching: under relay
+        routing the copied fast_model answered every turn regardless of what
+        the user asked for. ``select_model`` both sets the name and collapses
+        routing to single, so the chosen model is the one that runs.
+        """
         nonlocal model_client
-        model_client = ModelClient(
-            model_name=model_name,
-            timeout=cfg.request_timeout,
-            reasoning=cfg.reasoning_enabled,
-            routing_mode=cfg.routing_mode,
-            fast_model=cfg.fast_model,
-            reasoning_model=cfg.reasoning_model,
-        )
-        cfg.model_name = model_name
+        model_client.select_model(model_name)
+        cfg.model_name = model_client.model_name
+        cfg.routing_mode = model_client.routing_mode
         agent.model = model_client
 
     if not saved_sessions:

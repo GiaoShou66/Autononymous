@@ -696,10 +696,14 @@ def set_model():
         if not model_name:
             return jsonify({'error': 'No model provided'}), 400
 
-        agent.model.model_name = model_name
+        # select_model, not a bare assignment: under relay/hybrid routing
+        # model_name is never consulted, so assigning it alone leaves the
+        # configured fast model answering every turn.
+        agent.model.select_model(model_name)
 
         return jsonify({
             'model': agent.model.model_name,
+            'routing_mode': agent.model.routing_mode,
             'success': True,
         })
     except Exception as e:
@@ -759,8 +763,10 @@ def set_routing():
             model_name = (data.get('model') or '').strip()
             if not model_name:
                 return jsonify({'error': 'No model provided'}), 400
+            # select_model also refreshes last_routed_model, so /routing and
+            # routing_context report the model that actually answers.
+            agent.model.select_model(model_name)
             agent.model.routing_mode = 'single'
-            agent.model.model_name = model_name
         else:
             fast_model = (data.get('fast_model') or '').strip()
             reasoning_model = (data.get('reasoning_model') or '').strip()

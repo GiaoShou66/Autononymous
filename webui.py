@@ -199,7 +199,10 @@ class AgentServer:
         self.agent.require_approval = bool(data.get("require_approval", False))
         stored_model = str(data.get("model_name") or "").strip()
         if stored_model:
-            self.agent.model.model_name = stored_model
+            # select_model, not a bare assignment: a restored session must
+            # resume on the model it was using, not on whatever relay routing
+            # prefers today.
+            self.agent.model.select_model(stored_model)
         self.session_id = str(data.get("id", session_id))
         self.title = str(data.get("title") or "New chat")
 
@@ -491,16 +494,26 @@ def create_app(server: AgentServer) -> Starlette:
         name = (body.get("name") or "").strip()
         if not name:
             return JSONResponse({"error": "Missing model name."}, status_code=400)
-        server.agent.model.model_name = name
-        return JSONResponse({"model": name})
+        # select_model collapses relay/hybrid to single, so the model the
+        # user just picked is the one that actually answers.
+        server.agent.model.select_model(name)
+        return JSONResponse(
+            {"model": server.agent.model.model_name, "routing_mode": server.agent.model.routing_mode}
+        )
 
     async def api_routing_set(request: Request) -> JSONResponse:
         body = await request.json()
         model = server.agent.model
         if "routing_mode" in body:
             mode = (body.get("routing_mode") or "single").strip().lower()
-            if mode not in {"single", "hybrid"}:
-                return JSONResponse({"error": "routing_mode must be 'single' or 'hybrid'."}, status_code=400)
+            # relay is a supported mode (see ModelClient.chat), so refusing it
+            # here would make the web panel able to reach fewer states than
+            # config.yaml.
+            if mode not in {"single", "hybrid", "relay"}:
+                return JSONResponse(
+                    {"error": "routing_mode must be 'single', 'hybrid', or 'relay'."},
+                    status_code=400,
+                )
             model.routing_mode = mode
         if "fast_model" in body:
             model.fast_model = (body.get("fast_model") or "").strip()
