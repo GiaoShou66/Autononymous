@@ -129,12 +129,20 @@ def test_mutating_write_needs_no_approver_by_default(agent):
     assert agent.require_approval is False
     result = agent._execute_tool_inner("write_file", {"path": "a.txt", "content": "x"})
     assert "Blocked" not in result
+    # Assert the write actually happened. The version of this test that only
+    # checked for the absence of "Blocked" passed while the handler never ran:
+    # "a.txt" was denied by path containment as "Permission denied: ...", which
+    # contains no "Blocked", so a broken containment layer looked like success.
+    assert "Permission denied" not in result
+    assert (agent.tools.project_root / "a.txt").exists()
 
 
 def test_mutating_write_with_require_approval_and_no_approver_is_blocked(agent):
     agent.require_approval = True
     result = agent._execute_tool_inner("write_file", {"path": "a.txt", "content": "x"})
     assert "Blocked" in result
+    # A refusal must also mean nothing was written.
+    assert not (agent.tools.project_root / "a.txt").exists()
 
 
 # ---------------------------------------------------------------------------

@@ -1490,6 +1490,7 @@ def main(
         mode=cfg.mode,
         max_context_turns=cfg.max_context_turns,
         max_iterations=cfg.max_iterations,
+        restrict_to_project=cfg.restrict_to_project,
         max_auto_skills=cfg.max_auto_skills,
         skill_prompt_chars=cfg.skill_prompt_chars,
         mcp=MCPClientManager(cfg.mcp_servers, timeout=cfg.request_timeout),

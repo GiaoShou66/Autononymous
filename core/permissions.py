@@ -33,6 +33,12 @@ class ToolPermissions:
     denied_patterns: Set[str] = field(default_factory=set)
     max_file_size: int = 10 * 1024 * 1024  # 10MB default
     restrict_to_project: bool = True
+    # Resolved against this when a tool passes a relative path. Without it,
+    # is_path_allowed resolved relatives against the process CWD while the
+    # per-tool check in tools_registry resolved them against project_root - so
+    # the same argument could be denied by one layer and allowed by the other
+    # whenever the two roots differed.
+    project_root: Optional[Path] = None
     
     # Malicious command patterns to detect
     MALICIOUS_PATTERNS: List[str] = field(
@@ -50,8 +56,10 @@ class ToolPermissions:
     def __post_init__(self) -> None:
         """Initialize allowed paths with project root if restrict_to_project is True."""
         if self.restrict_to_project and not self.allowed_paths:
-            # Default to current working directory
-            self.allowed_paths.add(Path.cwd())
+            # Prefer an explicit project_root over the process CWD: the agent
+            # can be built against a project it was not launched from, and
+            # defaulting to CWD in that case denies every legitimate path.
+            self.allowed_paths.add(self.project_root or Path.cwd())
     
     def is_path_allowed(self, path: Path) -> bool:
         """
@@ -66,6 +74,12 @@ class ToolPermissions:
         if not self.restrict_to_project:
             return True
         
+        # A relative path is relative to the project, not to wherever the
+        # process happened to be started. Resolving against CWD here disagreed
+        # with _path_permission in tools_registry (which used project_root), so
+        # the two layers could reach opposite verdicts on the same argument.
+        if not path.is_absolute() and self.project_root is not None:
+            path = Path(self.project_root) / path
         path = path.resolve()
         for allowed in self.allowed_paths:
             allowed = allowed.resolve()

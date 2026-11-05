@@ -1306,9 +1306,20 @@ class Agent:
     # retrying once the cap is reached for this session.
     _compact_failures: int = field(default=0, repr=False)
     _compact_compaction_disabled: bool = field(default=False, repr=False)
-    # Set once the user has approved this turn's mutations, so a multi-tool
-    # turn does not re-prompt per call. Reset at the start of each ask().
-    _pre_approved: bool = field(default=False, repr=False)
+    # Whether file tools may touch paths outside the project root. Threaded
+    # into ToolPermissions below. Defaults to True: every real entry point
+    # passes cfg.restrict_to_project explicitly, so this default only governs
+    # direct construction (tests, embedding), and there the safe value is the
+    # right one - all three containment layers now agree on it.
+    #
+    # This replaces a dead `_pre_approved` flag: that one was read in two
+    # approval branches and written False in three places, but never written
+    # True, so `not self._pre_approved` was constant and the flag decided
+    # nothing. Worse than useless - it read like a working approval cache, so
+    # the obvious "optimisation" was to start setting it True from the
+    # approval callback, which would have silently disabled the gate that
+    # P0-1 exists to enforce.
+    restrict_to_project: bool = True
     # Permission checker for tool authorization (Phase 1 security fix)
     permission_checker: Optional[PermissionChecker] = field(default=None, repr=False)
     # Lazily-created agentic subsystems (persistent interpreter, browser,
@@ -1331,9 +1342,16 @@ class Agent:
         self.tool_registry = build_tool_registry(self)
         self.tool_dispatcher = ToolDispatcher(create_tool_registry(self))
         # Initialize permission checker (Phase 1 security fix)
+        # Drive containment from the same flag the tools layer and the config
+        # use. It used to be hardcoded True here, so cfg.restrict_to_project
+        # was parsed, shown in --config, documented, and then ignored: turning
+        # it off changed ProjectTools only, while this - the layer that
+        # actually denies calls at execution time - kept enforcing. Whichever
+        # way the operator set it, containment was on.
         permissions = ToolPermissions(
             allowed_paths={self.tools.project_root},
-            restrict_to_project=True,
+            restrict_to_project=self.restrict_to_project,
+            project_root=self.tools.project_root,
         )
         self.permission_checker = PermissionChecker(permissions)
 
@@ -2546,7 +2564,7 @@ class Agent:
                 needs_approval = tool.approval == "always" or (
                     tool.approval == "mutating" and self.require_approval
                 )
-                if needs_approval and not self._pre_approved:
+                if needs_approval:
                     detail = self._describe_mutation(name, arguments)
                     if tool.is_destructive:
                         detail = f"IRREVERSIBLE. {detail}"
@@ -2570,7 +2588,7 @@ class Agent:
                 # as a writer, gated by require_approval. Not "always", because
                 # an MCP server may legitimately be read-only and prompting on
                 # every call would make it unusable.
-                if self.require_approval and not self._pre_approved:
+                if self.require_approval:
                     detail = f"MCP tool {name} {arguments}"
                     if self._approval_cb is None:
                         return (
@@ -2711,8 +2729,6 @@ class Agent:
 
         self._approval_cb = on_approval
         self._ask_question_cb = on_ask_question
-        # Approval carries within one turn, never across turns.
-        self._pre_approved = False
 
         # UserPromptSubmit hooks can block a prompt or add context to it.
         if self.hooks and self.hooks.has("UserPromptSubmit"):

@@ -151,11 +151,19 @@ PATH_TOOLS = {
 }
 
 
-def _path_permission(project_root: Any) -> Callable[[Dict[str, Any]], PermissionDecision]:
+def _path_permission(
+    project_root: Any, restrict: bool = True
+) -> Callable[[Dict[str, Any]], PermissionDecision]:
     """Containment check for tools that take a ``path`` argument.
 
     A missing path returns ``passthrough`` rather than allow, so a malformed
     call still reaches the global policy instead of being silently approved.
+
+    ``restrict=False`` returns a check that never denies. This layer used to
+    deny unconditionally, which made ``restrict_to_project`` a lie: an operator
+    who set it false in config got the flag honoured by two of the three
+    containment layers and overridden by this one, so the setting had no
+    observable effect at all.
     """
     from pathlib import Path
 
@@ -164,6 +172,8 @@ def _path_permission(project_root: Any) -> Callable[[Dict[str, Any]], Permission
     def check(arguments: Dict[str, Any]) -> PermissionDecision:
         raw = arguments.get("path")
         if not raw:
+            return PermissionDecision.defer()
+        if not restrict:
             return PermissionDecision.defer()
         try:
             target = Path(raw)
@@ -181,11 +191,16 @@ def build_tool_registry(agent: "Agent") -> ToolRegistry:
     """Assemble every tool the agent can call, with its metadata attached."""
     registry = ToolRegistry()
     project_root = getattr(getattr(agent, "tools", None), "project_root", ".")
+    # Read the flag off the agent so the per-tool check obeys the same setting
+    # as the two other containment layers instead of always denying.
+    restrict = getattr(agent, "restrict_to_project", True)
 
     for name, handler in HANDLERS.items():
         meta = dict(TOOL_META.get(name, {}))
         if name in PATH_TOOLS:
-            meta.setdefault("check_permissions", _path_permission(project_root))
+            meta.setdefault(
+                "check_permissions", _path_permission(project_root, restrict)
+            )
         registry.add(build_tool(name, wrap(agent, handler), **meta))
 
     for name, method_name in AGENTIC_METHODS.items():

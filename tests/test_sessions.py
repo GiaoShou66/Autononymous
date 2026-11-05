@@ -101,6 +101,7 @@ def server(monkeypatch):
         compact_threshold = 40
         command_timeout = 10
         include_ignored_files = False
+        restrict_to_project = True
         skills_root = None
         memory_path = None
         mcp_servers = {}
