@@ -183,15 +183,24 @@ function createNewChat() {
     saveConversations();
     renderConversations();
     showEmptyState();
-    clearServerHistory();
+    // Deliberately no /api/clear here: the server keeps one Agent per
+    // conversation id, and this is a brand-new id, so its history is already
+    // empty. Clearing would just create a session to throw away.
 }
 
-// There's only one agent instance on the server, shared by every
-// "conversation" the sidebar shows — switching or starting a new one
-// must reset its history, or old context (and anything the model said
-// about itself) bleeds into the next conversation.
+// The server keeps one Agent per conversation (see web/server.py), so
+// switching conversations no longer shares history. This is only for
+// "clear this chat", where the same id has to be reset in place.
+function currentSessionId() {
+    return state.currentConversation || 'default';
+}
+
 function clearServerHistory() {
-    fetch('/api/clear', { method: 'POST' }).catch(err => {
+    fetch('/api/clear', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: currentSessionId() }),
+    }).catch(err => {
         console.error('Failed to clear server-side conversation history:', err);
     });
 }
@@ -678,6 +687,7 @@ async function sendToAPIAutonomous(message, typingEl) {
             body: JSON.stringify({
                 task: message,
                 mode: state.mode,
+                session_id: currentSessionId(),
             }),
             signal: state.currentAbortController.signal,
         });
@@ -716,6 +726,7 @@ async function sendToAPIStreaming(message, typingEl) {
         body: JSON.stringify({
             message,
             mode: state.mode,
+            session_id: currentSessionId(),
         }),
         signal: state.currentAbortController.signal,
     });
@@ -998,7 +1009,9 @@ function loadConversation(id) {
 
     state.currentConversation = id;
     state.messages = conv.messages || [];
-    clearServerHistory();
+    // No server-side clear: each conversation owns its own Agent, so this
+    // one's history is intact and must not be reset just because the user
+    // switched back to it.
 
     elements.chatTitle.textContent = conv.title;
     elements.messages.innerHTML = '';
