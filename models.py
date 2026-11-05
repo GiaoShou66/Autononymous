@@ -14,6 +14,28 @@ from requests.exceptions import ChunkedEncodingError
 OLLAMA_BASE_URL = "http://localhost:11434"
 ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 
+#: HTTP statuses worth retrying: transient conditions or rate limits, not a
+#: malformed request. 400/401/403/404 are deliberately absent - retrying a bad
+#: request just wastes time and delays the error the caller needs to see.
+RETRYABLE_STATUSES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+
+#: How many times a backend call is attempted before the failure is surfaced.
+DEFAULT_MAX_RETRIES = 3
+
+
+def mark_retryable(error: Dict[str, Any], status: Any) -> Dict[str, Any]:
+    """Tag an error message with whether the caller should try again.
+
+    Backends here never raise: ``_post_chat`` turns every failure into an
+    ordinary assistant message so one bad call cannot kill the loop. That is
+    good for robustness but it erased the signal a retry needs - the HTTP
+    status was popped and discarded, so the loop could not tell a 429 from a
+    typo. Carrying one extra key restores it without changing the message
+    shape anything else depends on.
+    """
+    error["_retryable"] = status in RETRYABLE_STATUSES
+    return error
+
 _COMPLEXITY_HINTS = (
     "analyze", "architecture", "debug", "design", "diagnose", "explain why",
     "implement", "investigate", "optimize", "plan", "reason", "refactor",
@@ -405,13 +427,22 @@ class _ChatCompletionsBackend:
             if exc.response is not None and exc.response.text:
                 details += f"\nBackend response: {exc.response.text[:1000]}"
             status = exc.response.status_code if exc.response is not None else None
-            return None, {
-                "role": "assistant",
-                "content": f"[{self.label} error] {details}",
-                "_status": status,
-            }
+            return None, mark_retryable(
+                {
+                    "role": "assistant",
+                    "content": f"[{self.label} error] {details}",
+                    "_status": status,
+                },
+                status,
+            )
         except Exception as exc:
-            return None, {"role": "assistant", "content": f"[{self.label} error] {exc}"}
+            # A connection reset or timeout has no status at all, which is the
+            # most retryable case of all. Mark it explicitly rather than
+            # leaving the key absent, so the loop's check is a simple truth test.
+            return None, mark_retryable(
+                {"role": "assistant", "content": f"[{self.label} error] {exc}"},
+                503,
+            )
 
     def chat(
         self,
@@ -696,9 +727,19 @@ class _AnthropicBackend:
             details = str(exc)
             if exc.response is not None and exc.response.text:
                 details += f"\nBackend response: {exc.response.text[:1000]}"
-            return {"role": "assistant", "content": f"[Anthropic error] {details}"}
+            status = exc.response.status_code if exc.response is not None else None
+            return mark_retryable(
+                {
+                    "role": "assistant",
+                    "content": f"[Anthropic error] {details}",
+                    "_status": status,
+                },
+                status,
+            )
         except Exception as exc:
-            return {"role": "assistant", "content": f"[Anthropic error] {exc}"}
+            return mark_retryable(
+                {"role": "assistant", "content": f"[Anthropic error] {exc}"}, 503
+            )
         
         if on_delta:
             # Handle streaming

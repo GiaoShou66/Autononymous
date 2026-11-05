@@ -1,103 +1,228 @@
-"""Tool registry for the ToolDispatcher.
+"""Tool registry: the single source of truth for what a tool *is*.
 
-This module provides a registry of tool functions that can be
-registered with the ToolDispatcher. The tools are wrappers around
-the existing Agent methods to maintain backward compatibility.
+Two functions, deliberately different shapes:
 
-In future phases, the actual tool implementations will be moved here
-as well, but for Phase 1 we only wrap the existing methods.
+- :func:`build_tool_registry` returns a :class:`~core.tool_def.ToolRegistry`
+  holding full :class:`~core.tool_def.ToolDef` objects. Policy reads metadata
+  from here, so nothing has to hard-code tool names any more.
+- :func:`create_tool_registry` returns the plain ``{name: callable}`` mapping
+  :class:`~core.tool_dispatcher.ToolDispatcher` expects, derived from the same
+  definitions. Kept so the dispatcher's contract does not change.
+
+Before this, the registry was a pass-through: every entry called back into
+``agent._execute_tool_inner``, so there were two dispatch tables and neither
+knew anything about the tools. Now the handlers live in
+``core.tool_handlers`` (filesystem, git, media) and on ``Agent`` (agentic
+techniques), and the metadata below is what plan mode, approval, and the
+concurrency policy consult.
 """
 
 from __future__ import annotations
 
-from typing import Callable, Dict, Any, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Callable, Dict, List
+
+from core.tool_def import PermissionDecision, ToolRegistry, build_tool
+from core.tool_handlers import HANDLERS, wrap
 
 if TYPE_CHECKING:
     from agent import Agent
 
 
-def create_tool_registry(agent: Any) -> Dict[str, Callable]:
+# ---------------------------------------------------------------------------
+# Metadata table
+#
+# is_read_only    -> stays available in plan mode; the important safety flag
+# is_destructive  -> irreversible (delete/overwrite/send-class); stronger approval
+# concurrency     -> two calls may overlap safely
+# ---------------------------------------------------------------------------
+
+READ = dict(is_read_only=True, is_concurrency_safe=True)
+READ_STATEFUL = dict(is_read_only=True, is_concurrency_safe=False)
+WRITE = dict(is_read_only=False, is_concurrency_safe=False)
+#: Planned state or bookkeeping - mutates, but no file or process is risked,
+#: so gating it behind an approval prompt is pure friction.
+QUIET_WRITE = dict(is_read_only=False, is_concurrency_safe=False, approval="never")
+DESTRUCTIVE = dict(
+    is_read_only=False,
+    is_destructive=True,
+    is_concurrency_safe=False,
+    approval="always",
+)
+
+#: Per-tool metadata, keyed by primary name.
+TOOL_META: Dict[str, Dict[str, Any]] = {
+    # -- files: reads ---------------------------------------------------
+    "read_file": dict(READ, search_hint="open and read a file's contents"),
+    "list_files": dict(READ, search_hint="list directory entries"),
+    "read_lines": dict(READ, search_hint="read a line range of a file"),
+    "get_outline": dict(READ, search_hint="structural outline of a source file"),
+    # -- files: writes --------------------------------------------------
+    "write_file": dict(WRITE, search_hint="create or overwrite a file"),
+    "apply_patch": dict(WRITE, search_hint="replace an exact snippet in a file"),
+    "add_file": dict(WRITE, search_hint="create an empty file"),
+    "create_directory": dict(WRITE, search_hint="make a directory"),
+    "undo_change": dict(WRITE, search_hint="revert the last tracked change"),
+    # -- files: irreversible --------------------------------------------
+    "delete_file": dict(DESTRUCTIVE, search_hint="delete a file permanently"),
+    "delete_code": dict(DESTRUCTIVE, search_hint="remove a code snippet permanently"),
+    # -- search ---------------------------------------------------------
+    "grep_search": dict(READ, search_hint="regex search across project files"),
+    "search_codebase": dict(READ, search_hint="semantic search over the codebase index"),
+    "search_web": dict(READ, search_hint="keyword search the public web"),
+    "fetch_url": dict(READ, search_hint="download one URL"),
+    "http_request": dict(READ_STATEFUL, search_hint="send a raw HTTP request"),
+    "validate_syntax": dict(READ, search_hint="syntax-check a source file"),
+    # -- execution ------------------------------------------------------
+    "run_command": dict(DESTRUCTIVE, search_hint="run a shell command"),
+    # -- media / data ---------------------------------------------------
+    "analyze_media": dict(READ_STATEFUL, search_hint="describe an image or audio file"),
+    "describe_image": dict(READ_STATEFUL, search_hint="vision description of an image"),
+    "analyze_video": dict(READ_STATEFUL, search_hint="extract frames and describe a video"),
+    "analyze_data": dict(READ_STATEFUL, search_hint="profile a dataset and chart it"),
+    # -- git ------------------------------------------------------------
+    "git_status": dict(READ, search_hint="working tree status"),
+    "git_diff": dict(READ, search_hint="show uncommitted changes"),
+    "git_commit": dict(WRITE, search_hint="commit staged changes"),
+    # -- state ----------------------------------------------------------
+    "remember": dict(QUIET_WRITE, search_hint="save a durable lesson to memory"),
+    # The task list is how a plan is recorded, so plan mode must allow writing
+    # to it - its own refusal message tells the model to use add_task.
+    "add_task": dict(
+        QUIET_WRITE, allowed_in_plan_mode=True, search_hint="add an item to the task list"
+    ),
+    "update_task": dict(
+        QUIET_WRITE, allowed_in_plan_mode=True, search_hint="change a task's status"
+    ),
+    "list_tasks": dict(READ, search_hint="show the current task list"),
+    # -- agents ---------------------------------------------------------
+    "spawn_agent": dict(WRITE, search_hint="delegate a task to a subagent"),
+    "ask_user_question": dict(
+        READ_STATEFUL,
+        requires_user_interaction=True,
+        search_hint="ask the user to choose between options",
+    ),
+    # -- skills ---------------------------------------------------------
+    "list_skill_files": dict(READ, search_hint="list files bundled with a skill"),
+    "read_skill_file": dict(READ, search_hint="read a file bundled with a skill"),
+    # -- agentic techniques ---------------------------------------------
+    # `think` is not read-only: react can dispatch any tool, including writers.
+    "think": dict(WRITE, search_hint="explicit reasoning or search strategy"),
+    "run_python": dict(WRITE, search_hint="execute Python in a persistent REPL"),
+    "web_research": dict(READ_STATEFUL, search_hint="search then extract ranked passages"),
+    "recall": dict(READ, search_hint="search long-term memory by relevance"),
+    "run_sop": dict(WRITE, search_hint="run an ordered procedure with validation"),
+    "orchestrate": dict(WRITE, search_hint="split a goal across worker agents"),
+    "computer_use": dict(DESTRUCTIVE, search_hint="drive the desktop GUI"),
+    "graph_recall": dict(READ, search_hint="query the project knowledge graph"),
+    "self_improve": dict(WRITE, search_hint="generate and verify practice tasks"),
+    "export_training_data": dict(WRITE, search_hint="export SFT or DPO training rows"),
+}
+
+#: Agentic technique tools whose handler is a method on ``Agent``.
+AGENTIC_METHODS: Dict[str, str] = {
+    "think": "_tool_think",
+    "run_python": "_tool_run_python",
+    "web_research": "_tool_web_research",
+    "recall": "_tool_recall",
+    "run_sop": "_tool_run_sop",
+    "orchestrate": "_tool_orchestrate",
+    "computer_use": "_tool_computer_use",
+    "graph_recall": "_tool_graph_recall",
+    "self_improve": "_tool_self_improve",
+    "export_training_data": "_tool_export_training_data",
+}
+
+#: Tools whose ``path`` argument must stay inside the project.
+PATH_TOOLS = {
+    "read_file",
+    "read_lines",
+    "get_outline",
+    "write_file",
+    "apply_patch",
+    "delete_file",
+    "delete_code",
+    "add_file",
+    "create_directory",
+    "validate_syntax",
+    "analyze_media",
+    "describe_image",
+    "analyze_video",
+    "analyze_data",
+}
+
+
+def _path_permission(project_root: Any) -> Callable[[Dict[str, Any]], PermissionDecision]:
+    """Containment check for tools that take a ``path`` argument.
+
+    A missing path returns ``passthrough`` rather than allow, so a malformed
+    call still reaches the global policy instead of being silently approved.
     """
-    Create a tool registry from an Agent instance.
+    from pathlib import Path
 
-    This extracts tool methods from the Agent and registers them
-    with the ToolDispatcher.
+    root = Path(project_root)
 
-    Args:
-        agent: Agent instance with tool methods
+    def check(arguments: Dict[str, Any]) -> PermissionDecision:
+        raw = arguments.get("path")
+        if not raw:
+            return PermissionDecision.defer()
+        try:
+            target = Path(raw)
+            if not target.is_absolute():
+                target = root / target
+            target.resolve().relative_to(root.resolve())
+        except (ValueError, OSError):
+            return PermissionDecision.deny(f"Path '{raw}' is outside the project root")
+        return PermissionDecision.defer()
 
-    Returns:
-        Dictionary mapping tool names to callable functions
+    return check
+
+
+def build_tool_registry(agent: "Agent") -> ToolRegistry:
+    """Assemble every tool the agent can call, with its metadata attached."""
+    registry = ToolRegistry()
+    project_root = getattr(getattr(agent, "tools", None), "project_root", ".")
+
+    for name, handler in HANDLERS.items():
+        meta = dict(TOOL_META.get(name, {}))
+        if name in PATH_TOOLS:
+            meta.setdefault("check_permissions", _path_permission(project_root))
+        registry.add(build_tool(name, wrap(agent, handler), **meta))
+
+    for name, method_name in AGENTIC_METHODS.items():
+        method = getattr(agent, method_name, None)
+        if method is None:  # pragma: no cover - defensive
+            continue
+        registry.add(build_tool(name, method, **TOOL_META.get(name, {})))
+
+    return registry
+
+
+def create_tool_registry(agent: "Agent") -> Dict[str, Callable]:
+    """Plain ``{name: callable}`` view for :class:`ToolDispatcher`.
+
+    Entries route back through ``agent._execute_tool_inner`` rather than
+    straight to the handler. That is deliberate: policy (plan mode, approval,
+    path containment) lives there, and a dispatcher entry bound directly to a
+    handler would run the tool while silently skipping every gate.
+
+    The dispatcher calls ``tool_func(**ctx.arguments)``, so these adapters take
+    keywords and re-pack them as the single positional dict handlers expect.
     """
-    tools: Dict[str, Callable] = {}
+    registry = getattr(agent, "tool_registry", None) or build_tool_registry(agent)
 
-    # File operations
-    tools["read_file"] = lambda **kwargs: agent._execute_tool_inner("read_file", kwargs)
-    tools["write_file"] = lambda **kwargs: agent._execute_tool_inner("write_file", kwargs)
-    tools["apply_patch"] = lambda **kwargs: agent._execute_tool_inner("apply_patch", kwargs)
-    tools["delete_file"] = lambda **kwargs: agent._execute_tool_inner("delete_file", kwargs)
-    tools["delete_code"] = lambda **kwargs: agent._execute_tool_inner("delete_code", kwargs)
-    tools["add_file"] = lambda **kwargs: agent._execute_tool_inner("add_file", kwargs)
-    tools["create_directory"] = lambda **kwargs: agent._execute_tool_inner("create_directory", kwargs)
+    def bind(tool_name: str) -> Callable:
+        def call(**kwargs: Any) -> Any:
+            return agent._execute_tool_inner(tool_name, kwargs)
 
-    # Search and navigation
-    tools["list_files"] = lambda **kwargs: agent._execute_tool_inner("list_files", kwargs)
-    tools["read_lines"] = lambda **kwargs: agent._execute_tool_inner("read_lines", kwargs)
-    tools["grep_search"] = lambda **kwargs: agent._execute_tool_inner("grep_search", kwargs)
-    tools["get_outline"] = lambda **kwargs: agent._execute_tool_inner("get_outline", kwargs)
-    tools["search_codebase"] = lambda **kwargs: agent._execute_tool_inner("search_codebase", kwargs)
-    tools["search_web"] = lambda **kwargs: agent._execute_tool_inner("search_web", kwargs)
+        return call
 
-    # Network and external
-    tools["fetch_url"] = lambda **kwargs: agent._execute_tool_inner("fetch_url", kwargs)
-    tools["http_request"] = lambda **kwargs: agent._execute_tool_inner("http_request", kwargs)
+    table: Dict[str, Callable] = {}
+    for tool in registry.all():
+        for name in [tool.name, *tool.aliases]:
+            table[name] = bind(tool.name)
+    return table
 
-    # Command execution
-    tools["run_command"] = lambda **kwargs: agent._execute_tool_inner("run_command", kwargs)
 
-    # Media analysis
-    tools["analyze_media"] = lambda **kwargs: agent._execute_tool_inner("analyze_media", kwargs)
-    tools["describe_image"] = lambda **kwargs: agent._execute_tool_inner("describe_image", kwargs)
-    tools["analyze_video"] = lambda **kwargs: agent._execute_tool_inner("analyze_video", kwargs)
-    tools["analyze_data"] = lambda **kwargs: agent._execute_tool_inner("analyze_data", kwargs)
-
-    # Git operations
-    tools["git_status"] = lambda **kwargs: agent._execute_tool_inner("git_status", kwargs)
-    tools["git_diff"] = lambda **kwargs: agent._execute_tool_inner("git_diff", kwargs)
-    tools["git_commit"] = lambda **kwargs: agent._execute_tool_inner("git_commit", kwargs)
-
-    # Validation
-    tools["validate_syntax"] = lambda **kwargs: agent._execute_tool_inner("validate_syntax", kwargs)
-
-    # Memory and tasks
-    tools["remember"] = lambda **kwargs: agent._execute_tool_inner("remember", kwargs)
-    tools["add_task"] = lambda **kwargs: agent._execute_tool_inner("add_task", kwargs)
-    tools["update_task"] = lambda **kwargs: agent._execute_tool_inner("update_task", kwargs)
-    tools["list_tasks"] = lambda **kwargs: agent._execute_tool_inner("list_tasks", kwargs)
-
-    # Agent operations
-    tools["spawn_agent"] = lambda **kwargs: agent._execute_tool_inner("spawn_agent", kwargs)
-    tools["ask_user_question"] = lambda **kwargs: agent._execute_tool_inner("ask_user_question", kwargs)
-
-    # Change management
-    tools["undo_change"] = lambda **kwargs: agent._execute_tool_inner("undo_change", kwargs)
-
-    # Skill operations
-    tools["list_skill_files"] = lambda **kwargs: agent._execute_tool_inner("list_skill_files", kwargs)
-    tools["read_skill_file"] = lambda **kwargs: agent._execute_tool_inner("read_skill_file", kwargs)
-
-    # Agentic techniques (reasoning, code, research, memory, orchestration, training)
-    tools["think"] = lambda **kwargs: agent._execute_tool_inner("think", kwargs)
-    tools["run_python"] = lambda **kwargs: agent._execute_tool_inner("run_python", kwargs)
-    tools["web_research"] = lambda **kwargs: agent._execute_tool_inner("web_research", kwargs)
-    tools["recall"] = lambda **kwargs: agent._execute_tool_inner("recall", kwargs)
-    tools["run_sop"] = lambda **kwargs: agent._execute_tool_inner("run_sop", kwargs)
-    tools["orchestrate"] = lambda **kwargs: agent._execute_tool_inner("orchestrate", kwargs)
-    tools["computer_use"] = lambda **kwargs: agent._execute_tool_inner("computer_use", kwargs)
-    tools["graph_recall"] = lambda **kwargs: agent._execute_tool_inner("graph_recall", kwargs)
-    tools["self_improve"] = lambda **kwargs: agent._execute_tool_inner("self_improve", kwargs)
-    tools["export_training_data"] = lambda **kwargs: agent._execute_tool_inner(
-        "export_training_data", kwargs
-    )
-
-    return tools
+def list_tool_names(agent: "Agent") -> List[str]:
+    registry = getattr(agent, "tool_registry", None) or build_tool_registry(agent)
+    return registry.names()

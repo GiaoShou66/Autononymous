@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Dict, Any, Callable, Optional
@@ -18,7 +21,8 @@ from reasoning import reflect, best_of_n
 from retrieval import CodeIndex
 from data_analysis import analyze_dataset
 from core.tool_dispatcher import ToolDispatcher, ToolContext, ToolResult
-from core.tools_registry import create_tool_registry
+from core.tools_registry import build_tool_registry, create_tool_registry
+from core.turn import TurnResult
 from core.permissions import ToolPermissions, PermissionChecker
 
 
@@ -1251,6 +1255,15 @@ class Agent:
     # When live history exceeds this many messages, fold the oldest turns into
     # the persistent rolling summary instead of discarding them. 0 disables.
     compact_threshold: int = 40
+    # Primary compaction trigger: compact when the live context reaches this
+    # fraction of the model's window. Counting messages was the wrong signal -
+    # a few large tool results fill a window that holds only a handful of
+    # turns. 0 disables the token trigger, leaving the message backstop.
+    compact_at_percent: float = 0.85
+    # Give up on auto-compaction after this many consecutive failures, so a
+    # model that always rejects the summary request cannot make every turn pay
+    # for a retry. 0 disables the cap.
+    max_compact_failures: int = 3
     # Project instructions (CLAUDE.md / AGENTS.md) injected into the prompt.
     project_instructions: str = ""
     # Claude Code-style planning + safety state.
@@ -1282,6 +1295,20 @@ class Agent:
     _ask_question_cb: Optional[Callable[[List[Dict[str, Any]]], str]] = field(default=None, repr=False)
     # Tool dispatcher for centralized tool execution (Phase 1 refactoring)
     tool_dispatcher: Optional[ToolDispatcher] = field(default=None, repr=False)
+    # Registry of ToolDef objects: the single source of truth for what each
+    # tool is (read-only? destructive? concurrency-safe?). Policy reads this
+    # instead of hard-coding tool names.
+    tool_registry: Optional[Any] = field(default=None, repr=False)
+    # Outcome of the most recent ask(): stop reason, turn count, and why each
+    # iteration continued. Set by ask(), readable by UIs and tests.
+    last_turn: Optional[Any] = field(default=None, repr=False)
+    # Compaction bookkeeping: consecutive failures, and a latch that stops
+    # retrying once the cap is reached for this session.
+    _compact_failures: int = field(default=0, repr=False)
+    _compact_compaction_disabled: bool = field(default=False, repr=False)
+    # Set once the user has approved this turn's mutations, so a multi-tool
+    # turn does not re-prompt per call. Reset at the start of each ask().
+    _pre_approved: bool = field(default=False, repr=False)
     # Permission checker for tool authorization (Phase 1 security fix)
     permission_checker: Optional[PermissionChecker] = field(default=None, repr=False)
     # Lazily-created agentic subsystems (persistent interpreter, browser,
@@ -1294,23 +1321,14 @@ class Agent:
     _graph: Optional[Any] = field(default=None, repr=False)
     _computer: Optional[Any] = field(default=None, repr=False)
 
-    # Tools that change files or system state (gated by plan mode / approval).
-    MUTATING_TOOLS = {
-        "write_file",
-        "apply_patch",
-        "delete_file",
-        "delete_code",
-        "add_file",
-        "create_directory",
-        "run_command",
-    }
-
     def __post_init__(self) -> None:
         if self.mcp:
             self.mcp.start()
         if not self.history:
             self.history.append({"role": "system", "content": SYSTEM_PROMPT})
-        # Initialize tool dispatcher (Phase 1 refactoring)
+        # Build the tool registry first: the dispatcher is derived from it, so
+        # there is one definition of every tool rather than two tables.
+        self.tool_registry = build_tool_registry(self)
         self.tool_dispatcher = ToolDispatcher(create_tool_registry(self))
         # Initialize permission checker (Phase 1 security fix)
         permissions = ToolPermissions(
@@ -1480,15 +1498,83 @@ class Agent:
         return f"Compacted {len(old)} older messages into persistent memory."
 
     def _maybe_compact(self) -> None:
-        """Auto-compact at a safe point (between user turns) when history is long."""
-        if not self.memory or self.compact_threshold <= 0:
+        """Auto-compact at a safe point (between user turns) when context is full.
+
+        Two triggers, either of which is enough:
+
+        - **tokens**: the estimated live context has passed
+          ``compact_at_percent`` of the model's window. This is the real
+          signal; a handful of long tool results can fill a window that
+          holds only a few messages.
+        - **messages**: the message count passed ``compact_threshold``, kept
+          as a backstop for when a window size is not known.
+
+        Failures are counted and, after ``max_compact_failures`` consecutive
+        failures, compaction is disabled for the rest of the session. Without
+        that cap a model that always rejects the summary request would retry
+        on every turn forever.
+        """
+        if not self.memory or self._compact_compaction_disabled:
             return
-        if len(self.history) - 1 > self.compact_threshold:
+        if self.max_compact_failures and self._compact_failures >= self.max_compact_failures:
+            self._compact_compaction_disabled = True
+            return
+
+        if not self._context_is_full():
+            return
+        try:
+            self.compact()
+            self._compact_failures = 0
+        except Exception:
+            # Compaction is best-effort; never block a user request on it.
+            self._compact_failures += 1
+
+    def _context_window_tokens(self) -> int:
+        """The model's context window, if the client knows it."""
+        window = getattr(self.model, "context_window", None)
+        if callable(window):
             try:
-                self.compact()
+                window = window()
             except Exception:
-                # Compaction is best-effort; never block a user request on it.
-                pass
+                window = None
+        try:
+            return int(window) if window else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def context_tokens(self) -> int:
+        """Rough size of the live history, in tokens.
+
+        Same chars/4 estimate the rest of the project uses. Tool results and
+        long file reads dominate, which is exactly why counting messages was
+        the wrong trigger.
+        """
+        total = 0
+        for message in self.history:
+            content = message.get("content")
+            if isinstance(content, str):
+                total += self._estimate_tokens(content)
+            elif content is not None:
+                total += self._estimate_tokens(json.dumps(content, ensure_ascii=False))
+            for call in message.get("tool_calls") or ():
+                total += self._estimate_tokens(json.dumps(call, ensure_ascii=False))
+        return total
+
+    def context_percent(self) -> float:
+        """Fraction of the context window in use, 0..1. 0 when unknown."""
+        window = self._context_window_tokens()
+        if window <= 0:
+            return 0.0
+        return min(1.0, self.context_tokens() / window)
+
+    def _context_is_full(self) -> bool:
+        """True when either trigger says it is time to compact."""
+        if self.compact_threshold > 0 and len(self.history) - 1 > self.compact_threshold:
+            return True
+        window = self._context_window_tokens()
+        if window <= 0 or self.compact_at_percent <= 0:
+            return False
+        return self.context_percent() >= self.compact_at_percent
 
     def reflect(self) -> str:
         """
@@ -1950,13 +2036,15 @@ class Agent:
             if pre.blocked:
                 return f"Blocked by PreToolUse hook: {pre.message}"
 
-        # Permission check (Phase 1 security fix)
-        if self.permission_checker:
-            is_allowed, denial_reason = self.permission_checker.check_tool_call(
-                name, arguments
-            )
-            if not is_allowed:
-                return f"Permission denied: {denial_reason}"
+        # NOTE: the project-wide PermissionChecker deliberately does NOT run here.
+        # It used to, and then ran again inside _execute_tool_inner via the
+        # dispatcher - so every call was checked twice, which double-incremented
+        # allowed_count/denied_count and made get_stats() meaningless. Worse,
+        # two layers checking at different points meant there was no defined
+        # precedence between them. Policy now lives in exactly one place
+        # (_execute_tool_inner), which also has the per-tool check the outer
+        # layer never saw. PreToolUse hooks stay here: they are not policy,
+        # they are user-supplied program logic that must see the call first.
 
         # Use tool dispatcher (Phase 1 refactoring)
         ctx = ToolContext(
@@ -1984,6 +2072,100 @@ class Agent:
             if post.blocked:
                 result = f"{result}\n\n[PostToolUse hook feedback] {post.message}"
         return result
+
+    #: Upper bound on how many tools of one batch may run at once. A turn
+    #: rarely asks for more than a few reads, and the cap stops a burst of
+    #: twenty from spawning twenty threads on a small machine.
+    _MAX_PARALLEL_TOOLS = 8
+
+    def _is_concurrency_safe(self, name: str, arguments: Optional[dict] = None) -> bool:
+        """Whether ``name`` may run alongside other tools in the same batch.
+
+        Metadata-driven, never a name list: a tool opts in by setting
+        ``is_concurrency_safe=True`` (the ``READ`` profile in
+        ``core/tools_registry.py`` does this for the read-only tools). Tools
+        that have not thought about it, and anything unregistered (MCP,
+        unknown), default to serial - the same safe default ``TOOL_DEFAULTS``
+        documents.
+        """
+        if self.tool_registry is None:
+            return False
+        try:
+            if self.tool_registry.get(name) is None:
+                return False
+            return bool(self.tool_registry.is_concurrency_safe(name))
+        except Exception:
+            return False
+
+    def _execute_tool_batch(
+        self,
+        calls: List[tuple],
+        on_tool_call: Optional[Callable[[str, dict, str], None]] = None,
+    ) -> List[str]:
+        """Execute one model turn's tool calls, overlapping the safe ones.
+
+        Returns the results in the order the model asked for them, so the
+        caller can pair each one with its ``tool_call_id`` unchanged.
+
+        Only *consecutive* concurrency-safe calls are overlapped. That is the
+        property that makes this safe to introduce at all: given
+        ``[write_file(a), read_file(a)]`` the read must observe the write, so
+        a safe call is never moved across an unsafe one. Each group therefore
+        sees exactly the sequence of mutations it would have seen running
+        serially, and parallelism cannot change the outcome - only the time.
+
+        ``on_tool_call`` is invoked from the calling thread after each result,
+        in completion order within a group, so a UI callback never has to be
+        thread-safe.
+        """
+        results: List[Optional[str]] = [None] * len(calls)
+        if not calls:
+            return []
+
+        def emit(index: int, result: str) -> None:
+            name, arguments = calls[index]
+            if on_tool_call:
+                on_tool_call(name, arguments, result)
+            results[index] = result
+
+        def run_one(index: int) -> tuple:
+            name, arguments = calls[index]
+            try:
+                return index, self._execute_tool(name, arguments)
+            except Exception as exc:
+                # One misbehaving tool must not take the batch down with it.
+                # _execute_tool_inner already catches handler errors, so this
+                # only fires for a failure in the hook/dispatch layer - but in
+                # a pool that exception would otherwise surface as a dead batch
+                # instead of the readable per-tool error the model can act on.
+                return index, f"Error: {exc}"
+
+        index = 0
+        total = len(calls)
+        while index < total:
+            if not self._is_concurrency_safe(calls[index][0], calls[index][1]):
+                # Serial call: same containment as the pooled path, so a raise
+                # in the hook/dispatch layer is reported for that one tool
+                # instead of aborting the turn.
+                emit(*run_one(index))
+                index += 1
+                continue
+
+            end = index
+            while end < total and self._is_concurrency_safe(calls[end][0], calls[end][1]):
+                end += 1
+            group = list(range(index, end))
+
+            if len(group) == 1:
+                emit(*run_one(group[0]))
+            else:
+                workers = min(len(group), self._MAX_PARALLEL_TOOLS)
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for done_index, result in pool.map(run_one, group):
+                        emit(done_index, result)
+            index = end
+
+        return [r if r is not None else "" for r in results]
 
     # ------------------------------------------------------------------
     # Agentic technique tools
@@ -2323,315 +2505,156 @@ class Agent:
         )
 
     def _execute_tool_inner(self, name: str, arguments: dict) -> str:
-        """Execute a tool call and return the result as a string."""
+        """Execute a tool call and return the result as a string.
+
+        Three policy gates run first, and each asks the tool's metadata rather
+        than a hard-coded name list:
+
+        1. plan mode refuses anything not declared read-only
+        2. approval asks the user before writes, and always before destructive ops
+        3. the tool's own permission hook (path containment, mostly) runs, then
+           the project-wide checker
+
+        After that the handler is a single registry lookup. Adding a tool no
+        longer means editing this method.
+        """
         try:
-            # Plan mode: refuse state-changing tools outright.
-            if self.plan_mode and name in self.MUTATING_TOOLS:
+            tool = self.tool_registry.get(name) if self.tool_registry else None
+
+            # Plan mode: reads pass, writers are refused. `add_task` is the
+            # documented exception - it is how a plan gets recorded.
+            if self.plan_mode and (tool is None or not tool.plan_mode_allows()):
                 return (
                     f"Blocked: plan mode is on, so '{name}' is not allowed. "
                     "Plan the change with add_task instead."
                 )
 
-            # Edit approval: ask the user before mutating tools run.
-            if (
-                self.require_approval
-                and name in self.MUTATING_TOOLS
-                and self._approval_cb is not None
-                and not self._pre_approved
-            ):
-                detail = self._describe_mutation(name, arguments)
-                if not self._approval_cb(name, detail):
-                    return f"Change rejected by user: {name} was not executed."
+            # Approval tier: "always" prompts regardless of settings, "mutating"
+            # only when the caller asked for approval, "never" never prompts.
+            #
+            # Fail CLOSED. This used to read `if tool is not None and
+            # self._approval_cb is not None`, which silently dropped the gate
+            # whenever no approver was wired - and that is the default for the
+            # web server (which passes no on_approval) and for every subagent
+            # (spawn_subagent builds a child Agent and calls child.ask(task)
+            # without one). So `run_command`, `delete_file` and
+            # `computer_use` - all declared approval="always" and
+            # is_destructive=True - executed with no prompt at all in those
+            # contexts. The metadata was right; the enforcement branch simply
+            # vanished. Absence of an approver now means refusal.
+            if tool is not None:
+                needs_approval = tool.approval == "always" or (
+                    tool.approval == "mutating" and self.require_approval
+                )
+                if needs_approval and not self._pre_approved:
+                    detail = self._describe_mutation(name, arguments)
+                    if tool.is_destructive:
+                        detail = f"IRREVERSIBLE. {detail}"
+                    if self._approval_cb is None:
+                        return (
+                            f"Blocked: '{name}' requires approval, but this run "
+                            "has no approver attached. Re-run from an "
+                            "interactive session, or attach an approval "
+                            "callback. (Destructive tools do not run "
+                            "unattended.)"
+                        )
+                    if not self._approval_cb(name, detail):
+                        return f"Change rejected by user: {name} was not executed."
 
             if self.mcp and self.mcp.has_tool(name):
+                # MCP tools are not in the local registry, so `tool` is None and
+                # the approval gate above never saw them - an MCP server could
+                # expose anything (delete, deploy, post) and it ran unclassified
+                # and unprompted. Treat an unclassified tool the way
+                # TOOL_DEFAULTS treats any tool that forgets to declare itself:
+                # as a writer, gated by require_approval. Not "always", because
+                # an MCP server may legitimately be read-only and prompting on
+                # every call would make it unusable.
+                if self.require_approval and not self._pre_approved:
+                    detail = f"MCP tool {name} {arguments}"
+                    if self._approval_cb is None:
+                        return (
+                            f"Blocked: MCP tool '{name}' requires approval, but "
+                            "this run has no approver attached."
+                        )
+                    if not self._approval_cb(name, detail):
+                        return f"Change rejected by user: {name} was not executed."
                 return self.mcp.call_tool(name, arguments)
 
-            if name == "read_file":
-                return self.tools.read_file(arguments["path"])
-
-            elif name == "list_files":
-                subdir = arguments.get("subdir")
-                files = self.tools.list_files(subdir=subdir or None)
-                if not files:
-                    return "No files found."
-                return "\n".join(
-                    str(f.relative_to(self.tools.project_root)) for f in files
-                )
-
-            elif name == "list_skill_files":
-                if not self.skills:
-                    return "No skill registry is configured."
-                skill_name = arguments["skill_name"]
-                skill = self.skills.get(skill_name)
-                if not skill:
-                    return f"Unknown skill: {skill_name}"
-                files = self.skills.list_skill_files(skill_name)
-                if not files:
-                    return f"No files found for skill: {skill_name}"
-                return "\n".join(str(f.relative_to(skill.root)) for f in files)
-
-            elif name == "read_skill_file":
-                if not self.skills:
-                    return "No skill registry is configured."
-                return self.skills.read_skill_file(
-                    arguments["skill_name"],
-                    arguments["path"],
-                )
-
-            elif name == "write_file":
-                self.tools.write_file(arguments["path"], arguments["content"])
-                return f"Successfully wrote file: {arguments['path']}"
-
-            elif name == "apply_patch":
-                changed = self.tools.apply_patch(
-                    arguments["path"],
-                    arguments["old_snippet"],
-                    arguments["new_snippet"],
-                )
-                if changed:
-                    return f"Successfully patched file: {arguments['path']}"
-                return (
-                    f"Old snippet not found in {arguments['path']}. "
-                    "No changes made."
-                )
-
-            elif name == "delete_file":
-                deleted = self.tools.delete_file(arguments["path"])
-                if deleted:
-                    return f"Successfully deleted file: {arguments['path']}"
-                return f"File not found: {arguments['path']}"
-
-            elif name == "delete_code":
-                removed = self.tools.delete_code(
-                    arguments["path"],
-                    arguments["snippet"],
-                )
-                if removed:
-                    return f"Successfully removed code from: {arguments['path']}"
-                return (
-                    f"Snippet not found in {arguments['path']}. "
-                    "No changes made."
-                )
-
-            elif name == "add_file":
-                result_path = self.tools.add_file(arguments["path"])
-                return f"Successfully created empty file: {result_path}"
-
-            elif name == "create_directory":
-                result_path = self.tools.create_directory(arguments["path"])
-                return f"Successfully created directory: {result_path}"
-
-            elif name == "fetch_url":
-                return fetch_url(
-                    arguments["url"],
-                    timeout=int(arguments.get("timeout") or 30),
-                )
-
-            elif name == "search_web":
-                return search_web(
-                    arguments["query"],
-                    max_results=int(arguments.get("max_results") or 5),
-                )
-
-            elif name == "search_codebase":
-                index = self._get_code_index()
-                hits = index.search(arguments["query"])
-                if not hits:
-                    return "No matching files found."
-                return index.render(hits)
-
-            elif name == "http_request":
-                return http_request(
-                    arguments.get("method", "GET"),
-                    arguments["url"],
-                    headers=arguments.get("headers"),
-                    params=arguments.get("params"),
-                    json_body=arguments.get("json_body"),
-                    data=arguments.get("data"),
-                    timeout=int(arguments.get("timeout") or 30),
-                )
-
-            elif name == "run_command":
-                return self.tools.run_command(arguments["command"])
-
-            elif name == "analyze_media":
-                path = arguments["path"]
-                prompt = arguments.get("prompt", "")
-                return analyze_media(path, prompt=prompt)
-
-            elif name == "describe_image":
-                path = arguments["path"]
-                prompt = arguments.get("prompt", "Describe this image in detail.")
-                try:
-                    b64_data, mime = encode_image_base64(path)
-                    description = self.model.describe_image(
-                        image_base64=b64_data,
-                        prompt=prompt,
-                        mime_type=mime,
-                    )
-                    from media import get_image_info
-                    metadata = get_image_info(path)
-                    return f"{metadata}\n\n=== AI Description ===\n{description}"
-                except Exception as exc:
-                    return f"Image analysis error: {exc}"
-
-            elif name == "analyze_video":
-                path = arguments["path"]
-                max_frames = int(arguments.get("max_frames") or 8)
-                prompt = arguments.get("prompt", "Describe what is happening in this video.")
-                try:
-                    result = analyze_video(path, max_frames=max_frames)
-                    parts = [
-                        f"=== Video Analysis ===",
-                        result["metadata"],
-                        f"\nExtracted {result['frame_count']} key frames.",
-                    ]
-                    # Send frames to vision model if available
-                    if result["frames"]:
-                        try:
-                            frame_desc = self.model.describe_images(
-                                images_base64=result["frames"],
-                                prompt=prompt,
-                            )
-                            parts.append(f"\n=== Visual Analysis ===\n{frame_desc}")
-                        except Exception:
-                            parts.append("\n(Vision model not available for frame analysis)")
-                    if result["transcript"]:
-                        parts.append(f"\n{result['transcript']}")
-                    else:
-                        parts.append("\n(No audio transcript available)")
-                    return "\n".join(parts)
-                except Exception as exc:
-                    return f"Video analysis error: {exc}"
-
-            elif name == "analyze_data":
-                chart_path = arguments.get("chart_path")
-                resolved_chart = self.tools._resolve_path(chart_path) if chart_path else None
-                return analyze_dataset(
-                    self.tools._resolve_path(arguments["path"]),
-                    chart_path=resolved_chart,
-                    max_preview_rows=min(max(int(arguments.get("max_preview_rows") or 8), 0), 20),
-                )
-
-            elif name == "read_lines":
-                return self.tools.read_lines(
-                    arguments["path"],
-                    start_line=int(arguments.get("start_line") or 1),
-                    end_line=int(arguments.get("end_line") or 100),
-                )
-
-            elif name == "grep_search":
-                return self.tools.grep_search(
-                    arguments["query"],
-                    subdir=arguments.get("subdir"),
-                    is_regex=bool(arguments.get("is_regex", False)),
-                    max_matches=int(arguments.get("max_matches") or 50),
-                )
-
-            elif name == "get_outline":
-                return self.tools.get_outline(arguments["path"])
-
-            elif name == "undo_change":
-                return self.tools.undo_last_change(arguments.get("path"))
-
-            elif name == "git_status":
-                return self.tools.git_status()
-
-            elif name == "git_diff":
-                return self.tools.git_diff(
-                    file_path=arguments.get("path"),
-                    staged=bool(arguments.get("staged", False)),
-                )
-
-            elif name == "git_commit":
-                return self.tools.git_commit(
-                    arguments["message"],
-                    add_all=bool(arguments.get("add_all", True)),
-                )
-
-            elif name == "validate_syntax":
-                return self.tools.validate_syntax(arguments["path"])
-
-            elif name == "remember":
-                if not self.memory:
-                    return "Persistent memory is not enabled."
-                note = arguments.get("note", "")
-                if self.memory.add_lesson(note):
-                    return f"Remembered: {note.strip()}"
-                return "Nothing saved (note was empty or already remembered)."
-
-            elif name == "add_task":
-                text = (arguments.get("text") or "").strip()
-                if not text:
-                    return "No task text provided."
-                task = self.add_task(text)
-                return f"Added task {task['id']}: {task['text']}"
-
-            elif name == "update_task":
-                task_id = int(arguments.get("task_id") or 0)
-                status = arguments.get("status", "")
-                if self.update_task(task_id, status):
-                    return f"Task {task_id} -> {status}"
-                return f"Could not update task {task_id} (unknown id or bad status)."
-
-            elif name == "list_tasks":
-                return self.render_tasks()
-
-            elif name == "spawn_agent":
-                task = (arguments.get("task") or "").strip()
-                if not task:
-                    return "No task provided for the subagent."
-                mode = arguments.get("mode")
-                return self.spawn_subagent(task, mode=mode)
-
-            elif name == "ask_user_question":
-                questions = arguments.get("questions") or []
-                if not questions:
-                    return "No questions provided."
-                if self._ask_question_cb is None:
-                    return (
-                        "ask_user_question is unavailable in this context (no interactive "
-                        "terminal, e.g. inside a subagent). Make a reasonable assumption, "
-                        "state it, and continue."
-                    )
-                return self._ask_question_cb(questions)
-
-            elif name == "think":
-                return self._tool_think(arguments)
-
-            elif name == "run_python":
-                return self._tool_run_python(arguments)
-
-            elif name == "web_research":
-                return self._tool_web_research(arguments)
-
-            elif name == "recall":
-                return self._tool_recall(arguments)
-
-            elif name == "run_sop":
-                return self._tool_run_sop(arguments)
-
-            elif name == "orchestrate":
-                return self._tool_orchestrate(arguments)
-
-            elif name == "computer_use":
-                return self._tool_computer_use(arguments)
-
-            elif name == "graph_recall":
-                return self._tool_graph_recall(arguments)
-
-            elif name == "self_improve":
-                return self._tool_self_improve(arguments)
-
-            elif name == "export_training_data":
-                return self._tool_export_training_data(arguments)
-
-            else:
+            if tool is None:
+                if self.tool_registry is None or not len(self.tool_registry):
+                    return f"Unknown tool: {name} (no tool registry is configured)"
                 return f"Unknown tool: {name}"
+
+            # Per-tool permission (path containment), then the project policy.
+            from core.tool_def import PermissionDecision, resolve_permissions
+
+            decisions = [tool.permission(arguments)]
+            if self.permission_checker:
+                allowed, reason = self.permission_checker.check_tool_call(name, arguments)
+                decisions.append(
+                    PermissionDecision.defer()
+                    if allowed
+                    else PermissionDecision.deny(reason or "denied by policy")
+                )
+            verdict = resolve_permissions(decisions)
+            if verdict.denied:
+                return f"Permission denied: {verdict.message}"
+
+            return str(tool.handler(verdict.updated_input or arguments))
         except Exception as exc:
             return f"Error: {exc}"
 
     # Main agentic loop
+
+    #: Backoff (seconds) between attempts of one model call. Short on purpose:
+    #: a rate limit usually clears in seconds, and a long turn should not stall.
+    _RETRY_BACKOFF = (0.5, 1.5, 3.0)
+
+    def _chat_with_retry(
+        self,
+        outbound: List[Message],
+        available_tools: List[Dict[str, Any]],
+        on_token: Optional[Callable[[str], None]],
+        on_retry: Optional[Callable[[int, str], None]] = None,
+    ) -> Any:
+        """Call the model, retrying transient failures.
+
+        Returns ``(response_msg, retries_used, last_error)``. The caller decides
+        what to record; this method only owns the retry decision, so the loop
+        keeps a single place where a continue reason is written.
+
+        Backends here never raise - they return an ordinary assistant message
+        whose ``_retryable`` key says whether another attempt has a chance
+        (see ``models.mark_retryable``). Without this, a 429 on a real backend
+        killed the whole turn: nothing in the loop ever looked at whether the
+        failure was transient. Retrying only the marked cases keeps a malformed
+        request from being retried pointlessly, and the backoff is bounded so a
+        hard outage still surfaces promptly instead of hanging.
+        """
+        attempt = 0
+        last_error = ""
+        while True:
+            if on_token and hasattr(self.model, "chat_stream"):
+                response = self.model.chat_stream(
+                    outbound, tools=available_tools, on_delta=on_token
+                )
+            else:
+                response = self.model.chat(outbound, tools=available_tools)
+
+            if not isinstance(response, dict) or not response.get("_retryable"):
+                return response, attempt, last_error
+
+            last_error = str(response.get("content") or "")
+            if attempt >= len(self._RETRY_BACKOFF):
+                return response, attempt, last_error
+
+            delay = self._RETRY_BACKOFF[attempt]
+            attempt += 1
+            if on_retry is not None:
+                on_retry(attempt, last_error)
+            time.sleep(delay)
+
     def ask(
         self,
         user_content: str,
@@ -2640,21 +2663,62 @@ class Agent:
         on_token: Optional[Callable[[str], None]] = None,
         on_ask_question: Optional[Callable[[List[Dict[str, Any]]], str]] = None,
     ) -> str:
-        """
-        Send a user message and let the agent autonomously call tools
-        until it produces a final text response.
+        """Send a user message and run the agent loop to a final answer.
 
-        on_tool_call(tool_name, arguments, result) is called after each
-        tool execution so the CLI can display progress.
+        Thin wrapper over :meth:`ask_turn`, which returns the full
+        :class:`~core.turn.TurnResult`. Callers that need to know *how* the
+        turn ended (truncated vs answered vs aborted) should call that instead.
         """
+        result = self.ask_turn(
+            user_content,
+            on_tool_call=on_tool_call,
+            on_approval=on_approval,
+            on_token=on_token,
+            on_ask_question=on_ask_question,
+        )
+        self.last_turn = result
+        return result.text
+
+    def ask_turn(
+        self,
+        user_content: str,
+        on_tool_call: Optional[Callable[[str, dict, str], None]] = None,
+        on_approval: Optional[Callable[[str, str], bool]] = None,
+        on_token: Optional[Callable[[str], None]] = None,
+        on_ask_question: Optional[Callable[[List[Dict[str, Any]]], str]] = None,
+    ) -> "TurnResult":
+        """Run one agent turn and report how it ended.
+
+        The loop body is unchanged in behaviour; what is new is that every
+        continue site records *why* it went round again, and every exit builds
+        a :class:`~core.turn.TurnResult` naming the stop reason. That makes the
+        loop testable without string-matching its final message, and gives an
+        interrupted turn something to resume from.
+        """
+        from core.turn import (
+            CONTINUE_API_RETRY,
+            CONTINUE_MISSED_TOOL_CALL,
+            CONTINUE_STOP_HOOK,
+            CONTINUE_TEXT_TOOL_CALL,
+            CONTINUE_TOOL_CALLS,
+            TurnAborted,
+            TurnState,
+            blocked_result,
+            describe_tool_calls,
+            parse_tool_arguments,
+            result_from_state,
+        )
+
         self._approval_cb = on_approval
         self._ask_question_cb = on_ask_question
+        # Approval carries within one turn, never across turns.
+        self._pre_approved = False
 
         # UserPromptSubmit hooks can block a prompt or add context to it.
         if self.hooks and self.hooks.has("UserPromptSubmit"):
             gate = self.hooks.run("UserPromptSubmit", {"prompt": user_content})
             if gate.blocked:
-                return f"Prompt blocked by hook: {gate.message}"
+                return blocked_result(f"Prompt blocked by hook: {gate.message}")
             if gate.context:
                 user_content = f"{user_content}\n\n[Hook context]\n{gate.context}"
 
@@ -2664,112 +2728,139 @@ class Agent:
         self._pin_goal(user_content)
         selected_skills = self._select_skills(user_content)
         self.last_used_skill_names = [skill.name for skill in selected_skills]
-        stop_continues = 0
+        state = TurnState(max_iterations=self.max_iterations)
 
-        for _ in range(self.max_iterations):
-            outbound = self._messages_for_model(selected_skills)
-            self.total_tokens_in += sum(
-                self._estimate_tokens(str(m.get("content") or "")) for m in outbound
-            )
-            available_tools = TOOL_SCHEMAS + (self.mcp.tool_schemas if self.mcp else [])
-            if on_token and hasattr(self.model, "chat_stream"):
-                response_msg = self.model.chat_stream(
-                    outbound, tools=available_tools, on_delta=on_token
+        try:
+            while not state.exhausted():
+                state.next_turn()
+                outbound = self._messages_for_model(selected_skills)
+                self.total_tokens_in += sum(
+                    self._estimate_tokens(str(m.get("content") or "")) for m in outbound
                 )
-            else:
-                response_msg = self.model.chat(outbound, tools=available_tools)
-            self.total_tokens_out += self._estimate_tokens(
-                str(response_msg.get("content") or "")
-            )
-
-            tool_calls = response_msg.get("tool_calls")
-            content = response_msg.get("content", "")
-
-            if not tool_calls:
-                text_tool_call = self._extract_text_tool_call(content)
-                if text_tool_call:
-                    name, args = text_tool_call
-                    result = self._execute_tool(name, args)
-
-                    if on_tool_call:
-                        on_tool_call(name, args, result)
-
-                    self.history.append({"role": "assistant", "content": content})
-                    self.history.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                "Tool result for "
-                                f"{name}({json.dumps(args, ensure_ascii=False)}):\n"
-                                f"{result}\n\n"
-                                "If this result is enough to answer the original "
-                                "request, reply now with {\"final\": \"your answer\"}. "
-                                "Only request another JSON tool if it is truly needed."
-                            ),
-                        }
+                available_tools = TOOL_SCHEMAS + (self.mcp.tool_schemas if self.mcp else [])
+                response_msg, retries_used, last_error = self._chat_with_retry(
+                    outbound,
+                    available_tools,
+                    on_token,
+                    on_retry=lambda n, err: state.record(
+                        CONTINUE_API_RETRY, f"attempt {n}: {err[:160]}"
+                    ),
+                )
+                # _chat_with_retry only hands back a still-retryable message when
+                # it has run out of attempts, so this is the exhausted case. A
+                # blip that recovered returns an ordinary message and falls
+                # through to the normal branches below, which record their own
+                # continue reason - the retry must not be mistaken for the loop
+                # going round again.
+                if isinstance(response_msg, dict) and response_msg.get("_retryable"):
+                    return result_from_state(
+                        state,
+                        f"Model call failed after {retries_used + 1} attempts: "
+                        f"{last_error or 'unknown error'}",
+                        final=False,
                     )
-                    continue
+                self.total_tokens_out += self._estimate_tokens(
+                    str(response_msg.get("content") or "")
+                )
 
-                if self._looks_like_missed_tool_call(content):
-                    self.history.append({"role": "assistant", "content": content})
-                    self.history.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                "You mentioned or needed a project tool, but you "
-                                "did not call it. Reply with only one JSON tool "
-                                "request, for example "
-                                "{\"tool\": \"read_file\", \"arguments\": "
-                                "{\"path\": \"README.md\"}}. Do not explain."
-                            ),
-                        }
-                    )
-                    continue
+                tool_calls = response_msg.get("tool_calls")
+                content = response_msg.get("content", "")
 
-                # No tool calls — final text response
-                text_final = self._extract_text_final(content)
-                if text_final is not None:
-                    content = text_final
+                if not tool_calls:
+                    text_tool_call = self._extract_text_tool_call(content)
+                    if text_tool_call:
+                        name, args = text_tool_call
+                        state.count_tool_calls([tool_calls])
+                        result = self._execute_tool(name, args)
 
-                if content:
-                    self.add_assistant_message(content)
+                        if on_tool_call:
+                            on_tool_call(name, args, result)
 
-                # A Stop hook can refuse to let the agent finish (once per request).
-                if self.hooks and self.hooks.has("Stop") and stop_continues < 1:
-                    stop = self.hooks.run("Stop", {"last_message": content})
-                    if stop.blocked:
-                        stop_continues += 1
+                        self.history.append({"role": "assistant", "content": content})
                         self.history.append(
-                            {"role": "user", "content": f"[Stop hook] {stop.message}"}
+                            {
+                                "role": "user",
+                                "content": (
+                                    "Tool result for "
+                                    f"{name}({json.dumps(args, ensure_ascii=False)}):\n"
+                                    f"{result}\n\n"
+                                    "If this result is enough to answer the original "
+                                    "request, reply now with {\"final\": \"your answer\"}. "
+                                    "Only request another JSON tool if it is truly needed."
+                                ),
+                            }
                         )
+                        state.record(CONTINUE_TEXT_TOOL_CALL, name)
                         continue
-                return content or "(No response from model)"
 
-            # The assistant message (with tool_calls) goes into history
-            self.history.append(response_msg)
+                    if self._looks_like_missed_tool_call(content):
+                        self.history.append({"role": "assistant", "content": content})
+                        self.history.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "You mentioned or needed a project tool, but you "
+                                    "did not call it. Reply with only one JSON tool "
+                                    "request, for example "
+                                    "{\"tool\": \"read_file\", \"arguments\": "
+                                    "{\"path\": \"README.md\"}}. Do not explain."
+                                ),
+                            }
+                        )
+                        state.record(CONTINUE_MISSED_TOOL_CALL)
+                        continue
 
-            # Execute each requested tool
-            for tc in tool_calls:
-                func = tc.get("function", {})
-                name = func.get("name", "unknown")
-                args = func.get("arguments", {})
+                    # No tool calls — final text response
+                    text_final = self._extract_text_final(content)
+                    if text_final is not None:
+                        content = text_final
 
-                # Some models return arguments as a JSON string
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except json.JSONDecodeError:
-                        args = {}
+                    if content:
+                        self.add_assistant_message(content)
 
-                result = self._execute_tool(name, args)
+                    # A Stop hook can refuse to let the agent finish (once per request).
+                    if self.hooks and self.hooks.has("Stop") and state.stop_continues < 1:
+                        stop = self.hooks.run("Stop", {"last_message": content})
+                        if stop.blocked:
+                            state.stop_continues += 1
+                            self.history.append(
+                                {"role": "user", "content": f"[Stop hook] {stop.message}"}
+                            )
+                            state.record(CONTINUE_STOP_HOOK, stop.message[:200])
+                            continue
+                    return result_from_state(state, content or "(No response from model)")
 
-                if on_tool_call:
-                    on_tool_call(name, args, result)
+                # The assistant message (with tool_calls) goes into history
+                self.history.append(response_msg)
+                state.count_tool_calls(tool_calls)
 
-                # Feed the tool result back to the model
-                tool_message = {"role": "tool", "content": result}
-                if tc.get("id"):
-                    tool_message["tool_call_id"] = tc["id"]
-                self.history.append(tool_message)
+                # Execute each requested tool. Concurrency-safe calls (the
+                # read-only ones) may overlap; everything else stays serial and
+                # in order. Results come back indexed the same way they were
+                # asked for, so the tool_call_id pairing below is unchanged.
+                parsed = []
+                for tc in tool_calls:
+                    func = tc.get("function", {})
+                    parsed.append(
+                        (func.get("name", "unknown"), parse_tool_arguments(func.get("arguments", {})))
+                    )
 
-        return "(Agent reached the maximum number of iterations.)"
+                results = self._execute_tool_batch(parsed, on_tool_call)
+
+                # Feed the tool results back to the model
+                for tc, result in zip(tool_calls, results):
+                    tool_message = {"role": "tool", "content": result}
+                    if tc.get("id"):
+                        tool_message["tool_call_id"] = tc["id"]
+                    self.history.append(tool_message)
+
+                state.record(CONTINUE_TOOL_CALLS, describe_tool_calls(tool_calls))
+
+        except TurnAborted as exc:
+            state.request_abort(str(exc))
+
+        # Budget exhausted (or the turn was aborted): say so explicitly rather
+        # than letting the placeholder text read as a final answer.
+        return result_from_state(
+            state, "(Agent reached the maximum number of iterations.)", final=False
+        )

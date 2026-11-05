@@ -529,16 +529,86 @@ function renderAskQuestion(data) {
     renderStep();
 }
 
+// Renders an approval prompt for a tool call the backend refused to run
+// unattended: { id, tool, detail }. The agent's tool gate is synchronous and
+// blocks its worker thread, so this must POST back to /api/chat/approve or the
+// stream stalls until the server times out — and a timeout deliberately denies.
+// Rendered in the same card style as ask_user_question because it is the same
+// kind of interruption: the turn cannot proceed until a human answers.
+function renderApproval(data) {
+    const { id, tool, detail } = data;
+    if (!id) return;
+
+    const wrapper = document.createElement('div');
+    wrapper.className = 'message assistant';
+    wrapper.innerHTML = `
+        <div class="message-header">
+            <div class="message-avatar"><i class="fas fa-shield-halved"></i></div>
+            <span class="message-sender">AI 助理</span>
+            <span class="message-time">${formatTime(new Date().toISOString())}</span>
+        </div>
+        <div class="question-options question-card approval-card"></div>
+    `;
+    elements.messages.appendChild(wrapper);
+    elements.messages.scrollTop = elements.messages.scrollHeight;
+    const card = wrapper.querySelector('.question-card');
+
+    const destructive = typeof detail === 'string' && detail.startsWith('IRREVERSIBLE');
+    const safeDetail = String(detail || '').replace(/[<>&]/g, (ch) => (
+        { '<': '&lt;', '>': '&gt;', '&': '&amp;' }[ch]
+    ));
+
+    card.innerHTML = `
+        <div class="approval-title">
+            <i class="fas fa-triangle-exclamation"></i>
+            需要你的授權：<code>${safeDetail ? tool : tool}</code>
+        </div>
+        <pre class="approval-detail">${safeDetail}</pre>
+        <div class="approval-actions">
+            <button class="btn-primary approval-allow" data-action="allow">允許執行</button>
+            <button class="btn-secondary approval-deny" data-action="deny">拒絕</button>
+        </div>
+    `;
+
+    const allowBtn = card.querySelector('[data-action="allow"]');
+    const denyBtn = card.querySelector('[data-action="deny"]');
+
+    const decide = (approved) => {
+        allowBtn.disabled = true;
+        denyBtn.disabled = true;
+        fetch('/api/chat/approve', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id, approved }),
+        }).then(() => {
+            card.innerHTML = approved
+                ? `<div class="question-answered"><i class="fas fa-circle-check"></i> 已允許 <code>${tool}</code></div>`
+                : `<div class="question-answered"><i class="fas fa-ban"></i> 已拒絕 <code>${tool}</code></div>`;
+        }).catch(err => {
+            console.error('Failed to send approval decision:', err);
+            card.innerHTML = `<div class="question-answered">傳送授權結果失敗。工具未執行。</div>`;
+        });
+    };
+
+    allowBtn.addEventListener('click', () => decide(true));
+    denyBtn.addEventListener('click', () => decide(false));
+
+    // Highlight the risk for irreversible operations so "allow" is not a reflex.
+    if (destructive) {
+        card.classList.add('approval-destructive');
+    }
+}
+
 function formatTime(timestamp) {
     const date = new Date(timestamp);
     const now = new Date();
     const diff = now - date;
 
-    if (diff < 60000) return '刚刚';
-    if (diff < 3600000) return `${Math.floor(diff / 60000)} 分钟前`;
-    if (diff < 86400000) return `${Math.floor(diff / 3600000)} 小时前`;
+    if (diff < 60000) return '剛剛';
+    if (diff < 3600000) return `${Math.floor(diff / 60000)} 分鐘前`;
+    if (diff < 86400000) return `${Math.floor(diff / 3600000)} 小時前`;
     
-    return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+    return date.toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' });
 }
 
 function stopGeneration() {
@@ -711,11 +781,16 @@ async function sendToAPIStreaming(message, typingEl) {
                             // Render an interactive picker; the stream stays
                             // open and resumes once /api/chat/answer is posted.
                             renderAskQuestion(data);
+                        } else if (data.type === 'approval') {
+                            // A destructive/mutating tool is waiting on consent.
+                            // The stream stays open and resumes once
+                            // /api/chat/approve is posted; a timeout denies.
+                            renderApproval(data);
                         } else if (data.type === 'end') {
                             // Streaming complete
                             break;
                         } else if (data.type === 'error') {
-                            throw new Error(data.message || 'Streaming error');
+                            throw new Error(data.message || '串流發生錯誤');
                         }
                     } catch (parseError) {
                         console.error('Error parsing SSE data:', parseError, line);

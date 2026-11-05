@@ -7,6 +7,7 @@ including path restrictions, command whitelists, and resource limits.
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Set, Optional, List
@@ -144,6 +145,11 @@ class PermissionChecker:
         self.permissions = permissions or ToolPermissions()
         self.denied_count: int = 0
         self.allowed_count: int = 0
+        # Tool calls may now overlap (see Agent._execute_tool_batch), so the
+        # counters below are read-modify-write from several threads at once.
+        # `+=` is not atomic under the GIL, so without this lock concurrent
+        # reads lose increments and get_stats() under-reports.
+        self._counter_lock = threading.Lock()
     
     def check_tool_call(
         self,
@@ -165,7 +171,8 @@ class PermissionChecker:
             path = arguments.get("path", "")
             if path:
                 if not self.permissions.is_path_allowed(Path(path)):
-                    self.denied_count += 1
+                    with self._counter_lock:
+                        self.denied_count += 1
                     return False, f"Path '{path}' is outside allowed project directory"
         
         # Check command execution
@@ -173,7 +180,8 @@ class PermissionChecker:
             command = arguments.get("command", "")
             if command:
                 if not self.permissions.is_command_allowed(command):
-                    self.denied_count += 1
+                    with self._counter_lock:
+                        self.denied_count += 1
                     return False, f"Command '{command}' is not allowed or appears malicious"
         
         # Check file size for write operations
@@ -182,10 +190,12 @@ class PermissionChecker:
             if content:
                 size = len(content.encode("utf-8"))
                 if not self.permissions.is_file_size_allowed(size):
-                    self.denied_count += 1
+                    with self._counter_lock:
+                        self.denied_count += 1
                     return False, f"Content size {size} bytes exceeds limit {self.permissions.max_file_size}"
         
-        self.allowed_count += 1
+        with self._counter_lock:
+            self.allowed_count += 1
         return True, None
     
     def get_stats(self) -> dict:
@@ -195,8 +205,11 @@ class PermissionChecker:
         Returns:
             Dictionary with allowed_count and denied_count
         """
+        with self._counter_lock:
+            allowed = self.allowed_count
+            denied = self.denied_count
         return {
-            "allowed": self.allowed_count,
-            "denied": self.denied_count,
-            "total": self.allowed_count + self.denied_count,
+            "allowed": allowed,
+            "denied": denied,
+            "total": allowed + denied,
         }

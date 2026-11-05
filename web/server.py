@@ -48,6 +48,15 @@ cfg = None
 _pending_questions: dict[str, Queue] = {}
 _pending_questions_lock = Lock()
 
+# Pending approval prompts: id -> Queue the browser's approve/deny decision is
+# delivered through. Same shape as _pending_questions, and for the same reason:
+# the agent's tool gate is synchronous and runs on the worker thread, so a
+# destructive tool has to block that thread until a human answers. Without this
+# the panel had no approver at all, which - now that the gate fails closed -
+# would refuse every destructive call outright.
+_pending_approvals: dict[str, Queue] = {}
+_pending_approvals_lock = Lock()
+
 # `agent` is one global instance shared by every request — agent.ask()
 # mutates agent.history (and the per-call _approval_cb/_ask_question_cb)
 # with no isolation between requests. Two concurrent agent.ask() calls can
@@ -261,6 +270,34 @@ def chat_stream():
                     with _pending_questions_lock:
                         _pending_questions.pop(qid, None)
 
+            def on_approval(name, detail):
+                """
+                Approval callback for destructive/mutating tools: pushes an
+                approval event to the browser and blocks this worker thread
+                until /api/chat/approve delivers a yes/no.
+
+                Denying on timeout is the only safe default - a prompt nobody
+                answered is not consent, and silently proceeding is exactly the
+                fail-open behaviour this callback exists to remove.
+                """
+                aid = uuid.uuid4().hex
+                decision_queue = Queue()
+                with _pending_approvals_lock:
+                    _pending_approvals[aid] = decision_queue
+                events.put({
+                    'type': 'approval',
+                    'id': aid,
+                    'tool': name,
+                    'detail': detail,
+                })
+                try:
+                    return bool(decision_queue.get(timeout=600))
+                except Empty:
+                    return False
+                finally:
+                    with _pending_approvals_lock:
+                        _pending_approvals.pop(aid, None)
+
             def worker():
                 try:
                     # Held for the whole agent.ask() call, including any
@@ -269,7 +306,12 @@ def chat_stream():
                     # request (another message, another tab) simply waits
                     # its turn here instead of corrupting shared history.
                     with _agent_lock:
-                        reply = agent.ask(message, on_token=on_token, on_ask_question=on_ask_question)
+                        reply = agent.ask(
+                            message,
+                            on_token=on_token,
+                            on_ask_question=on_ask_question,
+                            on_approval=on_approval,
+                        )
                     events.put({'type': 'done', 'reply': reply})
                 except Exception as exc:
                     events.put({'type': 'error', 'message': str(exc)})
@@ -299,6 +341,8 @@ def chat_stream():
                         streamed_any = True
                         yield f"data: {json.dumps(item)}\n\n"
                     elif kind == 'ask_question':
+                        yield f"data: {json.dumps(item)}\n\n"
+                    elif kind == 'approval':
                         yield f"data: {json.dumps(item)}\n\n"
                     elif kind == 'done':
                         final_reply = item.get('reply') or ''
@@ -360,6 +404,34 @@ def chat_answer():
         return jsonify({'success': True})
     except Exception as e:
         print(f"Error in chat_answer: {e}")
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/chat/approve', methods=['POST'])
+def chat_approve():
+    """
+    Deliver the user's yes/no for a pending approval prompt (sent to the
+    browser as an 'approval' SSE event) back to the worker thread blocked in
+    on_approval(), unblocking it so the agent can either run or refuse the
+    tool call.
+
+    Body: {"id": "<approval id from the SSE event>", "approved": bool}
+    """
+    try:
+        data = request.json or {}
+        aid = data.get('id')
+        approved = bool(data.get('approved'))
+
+        with _pending_approvals_lock:
+            decision_queue = _pending_approvals.get(aid)
+
+        if not aid or decision_queue is None:
+            return jsonify({'error': 'Unknown or already-answered approval id'}), 404
+
+        decision_queue.put(approved)
+        return jsonify({'success': True})
+    except Exception as e:
+        print(f"Error in chat_approve: {e}")
         return jsonify({'error': str(e)}), 500
 
 def _ingest_upload(path: Path) -> str:
