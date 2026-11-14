@@ -25,6 +25,11 @@ from tools import fetch_url, http_request, search_web
 
 
 def read_file(agent: Any, arguments: Dict[str, Any]) -> str:
+    # Agent.read_file_cached answers "unchanged" for a repeat read whose
+    # earlier text is still in history, and reads normally otherwise.
+    reader = getattr(agent, "read_file_cached", None)
+    if reader is not None:
+        return reader(arguments["path"])
     return agent.tools.read_file(arguments["path"])
 
 
@@ -256,9 +261,17 @@ def list_tasks(agent: Any, arguments: Dict[str, Any]) -> str:
 
 
 def spawn_agent(agent: Any, arguments: Dict[str, Any]) -> str:
+    from core.context import check_delegated_task
+
     task = (arguments.get("task") or "").strip()
     if not task:
         return "No task provided for the subagent."
+    # A subagent starts with no memory of this conversation. A task that says
+    # "based on your findings" points at context it cannot see, so refuse it
+    # here and let the model rewrite it, instead of running a doomed subagent.
+    refusal = check_delegated_task(task)
+    if refusal:
+        return refusal
     return agent.spawn_subagent(task, mode=arguments.get("mode"))
 
 

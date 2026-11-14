@@ -24,6 +24,8 @@ from core.tool_dispatcher import ToolDispatcher, ToolContext, ToolResult
 from core.tools_registry import build_tool_registry, create_tool_registry
 from core.turn import TurnResult
 from core.permissions import ToolPermissions, PermissionChecker
+from core import context as ctx
+
 
 
 SYSTEM_PROMPT = """
@@ -1306,6 +1308,39 @@ class Agent:
     # retrying once the cap is reached for this session.
     _compact_failures: int = field(default=0, repr=False)
     _compact_compaction_disabled: bool = field(default=False, repr=False)
+    # Context techniques (see core/context.py). A tool result over this many
+    # characters is written to disk and replaced by a preview and a path. 0
+    # turns the whole family off, which keeps old behaviour for callers that
+    # depend on seeing full output.
+    max_tool_result_chars: int = ctx.MAX_TOOL_RESULT_CHARS
+    # Directory the oversized results go to. None means a ``.agent_results``
+    # folder under the project root, created on first use.
+    tool_result_dir: Optional[Path] = None
+    # Per-request budget for all tool results combined; older ones beyond it
+    # are replaced by a pointer to their persisted copy.
+    tool_result_budget_chars: int = ctx.TOOL_RESULT_BUDGET_CHARS
+    # How many times a reply cut off by the output limit is resumed.
+    max_output_recoveries: int = ctx.MAX_OUTPUT_RECOVERY_ATTEMPTS
+    # Stop the turn after this many consecutive rounds of all-refused tool
+    # calls. 0 disables the brake.
+    max_denial_streak: int = 3
+    # How long a provider keeps a cached prompt prefix. After this gap the
+    # cache is assumed cold. One hour is the safe value: it is at least the
+    # longest lifetime any backend here offers, so we never clear results on
+    # a cache that was still warm.
+    cache_ttl_seconds: float = 3600.0
+    # Wall-clock time of the last model call; 0 means none yet this session.
+    _last_model_call_at: float = field(default=0.0, repr=False)
+    # Path -> (mtime, size, text) of files this agent read or wrote, used to
+    # return a short stub for an unchanged re-read and to refuse an overwrite
+    # of a file that changed on disk since it was last seen.
+    _read_state: Dict[str, Any] = field(default_factory=dict, repr=False)
+    _read_state_lock: Any = field(default_factory=threading.Lock, repr=False)
+    # Files read just before a compaction, re-injected right after it.
+    _files_to_restore: List[Dict[str, str]] = field(default_factory=list, repr=False)
+    # One reactive compaction per turn, so a request that is still too long
+    # after compacting surfaces as an error instead of looping forever.
+    _reactive_compact_used: bool = field(default=False, repr=False)
     # Whether file tools may touch paths outside the project root. Threaded
     # into ToolPermissions below. Defaults to True: every real entry point
     # passes cfg.restrict_to_project explicitly, so this default only governs
@@ -1354,6 +1389,13 @@ class Agent:
             project_root=self.tools.project_root,
         )
         self.permission_checker = PermissionChecker(permissions)
+        # Persisted tool results only need to outlive the conversation that
+        # made them. Clear week-old ones once per agent, and never let a disk
+        # problem here stop the agent from starting.
+        try:
+            ctx.prune_old_results(self._results_dir())
+        except Exception:
+            pass
 
     def add_user_message(self, content: str) -> None:
         self.history.append({"role": "user", "content": content})
@@ -1477,21 +1519,14 @@ class Agent:
             transcript_parts.append(f"{role}: {content}")
         transcript = "\n".join(transcript_parts)
 
-        instruction = (
-            "You are compressing an agent's older conversation so it fits in a limited "
-            "context window while losing as little useful information as possible. "
-            "Merge the previous summary with the new transcript into a single concise "
-            "summary. Keep concrete facts: the user's goals, decisions made, files changed, "
-            "commands run and their outcomes, and any unfinished work. Drop pleasantries and "
-            "duplicated detail. Reply with the summary text only."
-        )
-        prompt = instruction
+        prompt = ctx.summary_instruction()
         if prior_summary:
             prompt += f"\n\n=== Previous summary ===\n{prior_summary}"
         prompt += f"\n\n=== New transcript ===\n{transcript}"
 
         response = self.model.chat([{"role": "user", "content": prompt}])
-        summary = (response.get("content") or "").strip()
+        # The reply holds a scratchpad and a summary. Only the summary is kept.
+        summary = ctx.parse_summary(response.get("content") or "")
         return summary or prior_summary
 
     def compact(self, keep_recent: int = 10) -> str:
@@ -1510,10 +1545,36 @@ class Agent:
         recent_start = self._safe_tail_start(rest, len(rest) - keep_recent)
         old = rest[:recent_start]
         recent = rest[recent_start:]
+        # Note which files the dropped messages had read, before they go. The
+        # summary keeps the gist but loses the exact text, and the model's next
+        # step is often an edit to one of those files.
+        to_restore = ctx.read_files_to_restore(old)
         new_summary = self._summarize_messages(old, self.memory.rolling_summary)
         self.memory.set_summary(new_summary)
-        self.history = system + recent
+        restored = ctx.restoration_message(to_restore)
+        self.history = system + recent + ([restored] if restored else [])
+        # The prefix changed, so the provider's cache is cold and old tool
+        # results can be cleared without cost on the next request.
+        self._last_model_call_at = 0.0
+        self._read_state.clear()
         return f"Compacted {len(old)} older messages into persistent memory."
+
+    def _reactive_compact(self) -> bool:
+        """Compact after the backend refused the request as too long.
+
+        Tighter than the normal compaction: it keeps fewer recent messages,
+        because the request already failed at the current size. Returns True
+        when history actually shrank, so the caller knows a retry can help.
+        """
+        if not self.memory or self._compact_compaction_disabled:
+            return False
+        before = self.context_tokens()
+        try:
+            self.compact(keep_recent=4)
+        except Exception:
+            self._compact_failures += 1
+            return False
+        return self.context_tokens() < before
 
     def _maybe_compact(self) -> None:
         """Auto-compact at a safe point (between user turns) when context is full.
@@ -1839,31 +1900,36 @@ class Agent:
         return selected
 
     def _build_system_prompt(self, selected_skills: List[Skill]) -> str:
-        sections = [SYSTEM_PROMPT, ROLE_PROMPTS.get(self.mode, "")]
+        # Stable material first, per-turn material last. A provider that caches
+        # a prompt prefix can reuse the front of this text across turns; every
+        # section that changes between turns is appended after it, so a change
+        # never invalidates the cached part.
+        static = [SYSTEM_PROMPT, ROLE_PROMPTS.get(self.mode, "")]
+        if self.project_instructions.strip():
+            static.append(
+                "## Project instructions (from CLAUDE.md / AGENTS.md)\n"
+                + self.project_instructions.strip()
+            )
+        dynamic = []
         if self.plan_mode:
-            sections.append(
+            dynamic.append(
                 "## PLAN MODE IS ON\n"
                 "Do NOT modify files or run state-changing commands. Only read, "
                 "search, and investigate. Produce a concise step-by-step plan and "
                 "record it with the add_task tool. Wait for the user to turn plan "
                 "mode off before making any changes."
             )
-        if self.project_instructions.strip():
-            sections.append(
-                "## Project instructions (from CLAUDE.md / AGENTS.md)\n"
-                + self.project_instructions.strip()
-            )
         if self.tasks:
-            sections.append("## Current task list\n" + self.render_tasks())
+            dynamic.append("## Current task list\n" + self.render_tasks())
         if self.memory:
             memory_block = self.memory.render_for_prompt()
             if memory_block:
-                sections.append(memory_block)
+                dynamic.append(memory_block)
         working_block = self._render_working_memory()
         if working_block:
-            sections.append(working_block)
+            dynamic.append(working_block)
         if self.mcp and self.mcp.tool_names:
-            sections.append(
+            dynamic.append(
                 "Connected MCP tools are available through native tool calls. "
                 "For text-JSON tool mode, use these exact names: "
                 + ", ".join(self.mcp.tool_names)
@@ -1871,18 +1937,18 @@ class Agent:
             )
         routing_context = getattr(self.model, "routing_context", None)
         if callable(routing_context):
-            sections.append("## Active model routing\n" + routing_context())
+            dynamic.append("## Active model routing\n" + routing_context())
         if selected_skills:
             skill_blocks = "\n\n".join(
                 skill.format_for_prompt(max_chars=self.skill_prompt_chars)
                 for skill in selected_skills
             )
-            sections.append(
+            dynamic.append(
                 "Loaded skills for this request. Follow these instructions when "
                 "they are relevant, and use read_skill_file for bundled references.\n\n"
                 f"{skill_blocks}"
             )
-        return "\n\n".join(sections)
+        return "\n\n".join(section for section in static + dynamic if section)
 
     def _render_working_memory(self) -> str:
         """Short-term scratchpad, rendered fresh into each system prompt.
@@ -1958,7 +2024,53 @@ class Agent:
             # session); a plain user-role aside is accepted everywhere and
             # is how retrieval context is normally injected.
             messages.append({"role": "user", "content": context_block})
-        return messages
+        return self._apply_context_techniques(messages)
+
+    def _results_dir(self) -> Path:
+        """Where oversized tool results are persisted. Created on first use."""
+        if self.tool_result_dir is not None:
+            return Path(self.tool_result_dir)
+        return Path(self.tools.project_root) / ".agent_results"
+
+    def _apply_context_techniques(self, messages: List[Message]) -> List[Message]:
+        """Apply the per-request tool-result budget to the outbound copy.
+
+        This runs on the copy that goes to the model, never on stored history.
+        It keeps the newest tool results that fit the budget and replaces older
+        ones with a pointer to their persisted copy. Clearing old results
+        outright is a different step, see :meth:`_maybe_microcompact`, because
+        that one must change stored history to keep the prompt prefix stable.
+        """
+        if self.max_tool_result_chars <= 0:
+            return messages
+        return ctx.apply_tool_result_budget(
+            messages, self._results_dir(), self.tool_result_budget_chars
+        )
+
+    def _prompt_cache_is_cold(self) -> bool:
+        """True when the provider has almost certainly dropped our cached prefix.
+
+        A fresh Agent (no model call yet) and a gap longer than the cache
+        lifetime both count. Clearing old tool results is free in that state,
+        because the whole prefix is going to be rewritten anyway.
+        """
+        if self._last_model_call_at <= 0:
+            return True
+        return (time.time() - self._last_model_call_at) > self.cache_ttl_seconds
+
+    def _maybe_microcompact(self) -> None:
+        """Clear old tool results from stored history when the cache is cold.
+
+        Mutates history on purpose. If the clearing only applied to the
+        outbound copy, the next request (cache now warm, so no clearing) would
+        send the old results again and move the prefix back.
+        """
+        if self.max_tool_result_chars <= 0 or not self._prompt_cache_is_cold():
+            return
+        cleared = ctx.microcompact(self.history)
+        if cleared is not self.history:
+            self.history = cleared
+            self._read_state.clear()
 
     def _extract_text_tool_call(self, content: str) -> tuple[str, dict] | None:
         """
@@ -2065,13 +2177,13 @@ class Agent:
         # they are user-supplied program logic that must see the call first.
 
         # Use tool dispatcher (Phase 1 refactoring)
-        ctx = ToolContext(
+        tool_ctx = ToolContext(
             tool_name=name,
             arguments=arguments,
             user_message=self.history[-1].get("content", "") if self.history else "",
             conversation_history=self.history,
         )
-        result_obj = self.tool_dispatcher.dispatch(ctx)
+        result_obj = self.tool_dispatcher.dispatch(tool_ctx)
 
         if result_obj.success:
             result = result_obj.output
@@ -2089,7 +2201,89 @@ class Agent:
             )
             if post.blocked:
                 result = f"{result}\n\n[PostToolUse hook feedback] {post.message}"
-        return result
+        return self._spill_large_result(name, result)
+
+    #: Largest file whose text is remembered for the unchanged-re-read check.
+    _READ_CACHE_MAX_CHARS = 200_000
+
+    def read_file_cached(self, path: str) -> str:
+        """Read a file, or say it is unchanged when the model already has it.
+
+        Models re-read the same file many times in one task. When the file has
+        not changed on disk and its earlier text is still sitting verbatim in
+        history, a short note replaces the full text. The history check is the
+        important part: after a compaction, a microcompact, or a spill to disk
+        the earlier text is gone, and a note pointing at it would leave the
+        model with nothing. In those cases the file is simply read again.
+        """
+        target = self.tools._resolve_path(path)
+        try:
+            stat = target.stat()
+        except OSError:
+            return self.tools.read_file(path)  # raises the usual readable error
+        key = str(target)
+        signature = (stat.st_mtime_ns, stat.st_size)
+
+        with self._read_state_lock:
+            previous = self._read_state.get(key)
+        if previous and previous[0] == signature and self._text_in_history(previous[1]):
+            return (
+                f"[{path} is unchanged since you read it earlier in this "
+                "conversation. Its full content is already above.]"
+            )
+
+        text = self.tools.read_file(path)
+        if len(text) <= self._READ_CACHE_MAX_CHARS:
+            with self._read_state_lock:
+                self._read_state[key] = (signature, text)
+        return text
+
+    def _text_in_history(self, text: str) -> bool:
+        """True when ``text`` still appears whole inside a tool message."""
+        for message in self.history:
+            if message.get("role") != "tool":
+                continue
+            content = message.get("content")
+            if isinstance(content, str) and text in content:
+                return True
+        return False
+
+    def _tool_schemas(self) -> List[Dict[str, Any]]:
+        """Tool schemas in a stable order: built-ins by name, then MCP by name.
+
+        The tool list is part of the prompt prefix. An order that shifts
+        between requests, or an MCP tool that lands between two built-ins,
+        changes the prefix and defeats any provider-side prefix cache.
+        """
+
+        def name_of(schema: Dict[str, Any]) -> str:
+            return str((schema.get("function") or {}).get("name") or "")
+
+        builtin = sorted(TOOL_SCHEMAS, key=name_of)
+        external = sorted(self.mcp.tool_schemas if self.mcp else [], key=name_of)
+        return builtin + external
+
+    def _spill_large_result(self, name: str, result: str) -> str:
+        """Replace an oversized tool result with a preview and a file path.
+
+        The full text goes to disk, so the model can still read any part of it
+        with read_lines, but the bytes stop riding along in every later request.
+        A limit of 0 turns this off. A disk error must never lose the result,
+        so on failure the original text is returned unchanged.
+        """
+        if self.max_tool_result_chars <= 0 or not isinstance(result, str):
+            return result
+        try:
+            preview = ctx.persist_tool_result(
+                result,
+                name,
+                self._results_dir(),
+                call_id=f"{int(time.time() * 1000)}",
+                limit=self.max_tool_result_chars,
+            )
+        except OSError:
+            return result
+        return preview if preview is not None else result
 
     #: Upper bound on how many tools of one batch may run at once. A turn
     #: rarely asks for more than a few reads, and the cap stops a burst of
@@ -2617,7 +2811,16 @@ class Agent:
                 )
             verdict = resolve_permissions(decisions)
             if verdict.denied:
-                return f"Permission denied: {verdict.message}"
+                # A bare "denied" teaches the model nothing. Name the tool and
+                # the reason, and say what to do instead, so the next attempt
+                # changes rather than repeating the same call.
+                reason = verdict.message or "the permission policy rejected it"
+                return (
+                    f"Permission denied for {name}: {reason}. "
+                    "Do not retry the same call. If the task can be done "
+                    "another way, do that; otherwise tell the user what you "
+                    "need and stop."
+                )
 
             return str(tool.handler(verdict.updated_input or arguments))
         except Exception as exc:
@@ -2716,6 +2919,8 @@ class Agent:
         from core.turn import (
             CONTINUE_API_RETRY,
             CONTINUE_MISSED_TOOL_CALL,
+            CONTINUE_OUTPUT_LIMIT,
+            CONTINUE_PROMPT_TOO_LONG,
             CONTINUE_STOP_HOOK,
             CONTINUE_TEXT_TOOL_CALL,
             CONTINUE_TOOL_CALLS,
@@ -2729,6 +2934,14 @@ class Agent:
 
         self._approval_cb = on_approval
         self._ask_question_cb = on_ask_question
+        # A turn starts clean: one reactive compaction and a fresh count of
+        # output-limit recoveries are available to it.
+        self._reactive_compact_used = False
+        state_output_recoveries = 0
+        # Rounds in a row where every tool call was refused by policy. Three in
+        # a row means the model is retrying a blocked action, so the turn stops
+        # and says why instead of spending the whole iteration budget on it.
+        state_denial_streak = 0
 
         # UserPromptSubmit hooks can block a prompt or add context to it.
         if self.hooks and self.hooks.has("UserPromptSubmit"):
@@ -2739,6 +2952,9 @@ class Agent:
                 user_content = f"{user_content}\n\n[Hook context]\n{gate.context}"
 
         self._maybe_compact()
+        # A cold cache makes clearing old tool results free; do it before the
+        # new user message is added so the cleared prefix stays stable.
+        self._maybe_microcompact()
         self.add_user_message(user_content)
         # Pin the goal so compaction and long tool loops cannot drop it.
         self._pin_goal(user_content)
@@ -2753,7 +2969,7 @@ class Agent:
                 self.total_tokens_in += sum(
                     self._estimate_tokens(str(m.get("content") or "")) for m in outbound
                 )
-                available_tools = TOOL_SCHEMAS + (self.mcp.tool_schemas if self.mcp else [])
+                available_tools = self._tool_schemas()
                 response_msg, retries_used, last_error = self._chat_with_retry(
                     outbound,
                     available_tools,
@@ -2762,6 +2978,14 @@ class Agent:
                         CONTINUE_API_RETRY, f"attempt {n}: {err[:160]}"
                     ),
                 )
+                self._last_model_call_at = time.time()
+                # The finish reason is a private key the backend attached for
+                # this loop. It must be removed before the message can be stored
+                # in history, because history is sent back verbatim and strict
+                # chat APIs reject unknown keys on a stored message.
+                finish_reason = ""
+                if isinstance(response_msg, dict):
+                    finish_reason = str(response_msg.pop("_finish_reason", "") or "")
                 # _chat_with_retry only hands back a still-retryable message when
                 # it has run out of attempts, so this is the exhausted case. A
                 # blip that recovered returns an ordinary message and falls
@@ -2775,12 +2999,47 @@ class Agent:
                         f"{last_error or 'unknown error'}",
                         final=False,
                     )
+                # The request itself was too long. Compact once and repeat the
+                # call. A second rejection in the same turn is reported rather
+                # than retried, so a prompt that cannot be shrunk cannot loop.
+                if ctx.is_prompt_too_long(response_msg):
+                    if not self._reactive_compact_used and self._reactive_compact():
+                        self._reactive_compact_used = True
+                        state.record(CONTINUE_PROMPT_TOO_LONG, "compacted history")
+                        continue
+                    return result_from_state(
+                        state,
+                        str(response_msg.get("content") or "Prompt too long."),
+                        final=False,
+                    )
                 self.total_tokens_out += self._estimate_tokens(
                     str(response_msg.get("content") or "")
                 )
 
                 tool_calls = response_msg.get("tool_calls")
                 content = response_msg.get("content", "")
+
+                # The reply stopped because it ran out of output tokens. Keep
+                # what was written and ask the model to resume, a bounded
+                # number of times. Without this a long answer simply ends in
+                # the middle of a sentence and is reported as finished.
+                if ctx.hit_output_limit(response_msg, finish_reason) and content:
+                    if state_output_recoveries < self.max_output_recoveries:
+                        state_output_recoveries += 1
+                        self.history.append({"role": "assistant", "content": content})
+                        self.history.append(
+                            {
+                                "role": "user",
+                                "content": ctx.recovery_nudge(
+                                    state_output_recoveries, self.max_output_recoveries
+                                ),
+                            }
+                        )
+                        state.record(
+                            CONTINUE_OUTPUT_LIMIT,
+                            f"attempt {state_output_recoveries}",
+                        )
+                        continue
 
                 if not tool_calls:
                     text_tool_call = self._extract_text_tool_call(content)
@@ -2834,6 +3093,15 @@ class Agent:
                     if content:
                         self.add_assistant_message(content)
 
+                    # A backend failure is not an answer, so a Stop hook must not
+                    # judge it. The hook would block the error text, the loop
+                    # would retry, the backend would fail again, and the cycle
+                    # would repeat for as long as the hook kept blocking.
+                    if ctx.is_api_error(response_msg):
+                        return result_from_state(
+                            state, content or "(No response from model)", final=False
+                        )
+
                     # A Stop hook can refuse to let the agent finish (once per request).
                     if self.hooks and self.hooks.has("Stop") and state.stop_continues < 1:
                         stop = self.hooks.run("Stop", {"last_message": content})
@@ -2871,6 +3139,21 @@ class Agent:
                     self.history.append(tool_message)
 
                 state.record(CONTINUE_TOOL_CALLS, describe_tool_calls(tool_calls))
+
+                if results and all(
+                    str(r).startswith(("Permission denied for", "Blocked:")) for r in results
+                ):
+                    state_denial_streak += 1
+                else:
+                    state_denial_streak = 0
+                if state_denial_streak >= self.max_denial_streak > 0:
+                    return result_from_state(
+                        state,
+                        f"Stopped: {state_denial_streak} rounds in a row where every "
+                        "tool call was refused by policy. Tell me what you want "
+                        "allowed, or change the approach.",
+                        final=False,
+                    )
 
         except TurnAborted as exc:
             state.request_abort(str(exc))

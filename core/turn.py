@@ -43,6 +43,10 @@ CONTINUE_MISSED_TOOL_CALL = "missed_tool_call"
 CONTINUE_STOP_HOOK = "stop_hook"
 #: Reserved for a retried API call after a retryable error.
 CONTINUE_API_RETRY = "api_retry"
+#: A reply was cut off by the output limit and the model was told to resume.
+CONTINUE_OUTPUT_LIMIT = "output_limit"
+#: The request was too long, history was compacted, and the call was repeated.
+CONTINUE_PROMPT_TOO_LONG = "prompt_too_long"
 
 CONTINUE_REASONS = (
     CONTINUE_TOOL_CALLS,
@@ -50,6 +54,8 @@ CONTINUE_REASONS = (
     CONTINUE_MISSED_TOOL_CALL,
     CONTINUE_STOP_HOOK,
     CONTINUE_API_RETRY,
+    CONTINUE_OUTPUT_LIMIT,
+    CONTINUE_PROMPT_TOO_LONG,
 )
 
 
