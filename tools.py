@@ -107,7 +107,14 @@ class ProjectTools:
     project_root: Path
     command_timeout: int = 3600
     include_ignored_files: bool = True
-    restrict_to_project: bool = False
+    # Containment backstop. Real callers pass cfg.restrict_to_project, so this
+    # default only governs direct construction (mostly tests and embedding).
+    # It defaults to True because the two layers that enforce containment -
+    # this one and ToolPermissions.is_path_allowed - used to disagree: this
+    # defaulted False while the enforcing one was hardcoded True, so the YAML
+    # key looked like it worked and silently did nothing. When two guards share
+    # a name, the fallback must be the safe one.
+    restrict_to_project: bool = True
     changes: ChangeTracker = field(default_factory=ChangeTracker)
 
     def __post_init__(self) -> None:

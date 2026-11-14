@@ -112,6 +112,11 @@ class AgentMemory:
             bullets = "\n".join(f"- {lesson}" for lesson in self.lessons)
             parts.append("Lessons and facts to remember and apply:\n" + bullets)
         block = "\n\n".join(parts)
+        # Line and byte caps first. They drop the oldest lines and say so, so
+        # one enormous note cannot crowd out everything written after it.
+        from core.context import cap_memory_text
+
+        block = cap_memory_text(block)
         if len(block) > max_chars:
             block = block[:max_chars].rstrip() + "\n...[memory truncated]..."
         return block

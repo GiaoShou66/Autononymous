@@ -22,3 +22,6 @@ venv/
 .DS_Store
 .vscode/
 .idea/
+
+# Oversized tool results the agent spills to disk
+.agent_results/

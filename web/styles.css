@@ -773,6 +773,67 @@ body {
     color: var(--accent);
 }
 
+/* Approval prompt for tools the backend refused to run unattended. Shares the
+   question-card shell so an interruption looks like an interruption, not like
+   a different feature. Destructive calls get a warning accent so "allow" is a
+   deliberate choice rather than a reflex. */
+.approval-card {
+    border-color: var(--border);
+}
+
+.approval-destructive {
+    border-color: #e0a03a;
+}
+
+.approval-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    margin-bottom: 10px;
+}
+
+.approval-destructive .approval-title i {
+    color: #e0a03a;
+}
+
+.approval-title code {
+    font-family: var(--font-mono, monospace);
+    font-size: 12.5px;
+    padding: 1px 6px;
+    border-radius: 6px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+}
+
+.approval-detail {
+    margin: 0 0 12px;
+    padding: 10px 12px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    font-family: var(--font-mono, monospace);
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 240px;
+    overflow: auto;
+}
+
+.approval-actions {
+    display: flex;
+    gap: 8px;
+}
+
+.approval-actions button:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
 .message-actions {
     margin-top: 6px;
     margin-left: 40px;

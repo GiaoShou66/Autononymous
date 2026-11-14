@@ -48,18 +48,158 @@ cfg = None
 _pending_questions: dict[str, Queue] = {}
 _pending_questions_lock = Lock()
 
-# `agent` is one global instance shared by every request — agent.ask()
-# mutates agent.history (and the per-call _approval_cb/_ask_question_cb)
-# with no isolation between requests. Two concurrent agent.ask() calls can
-# interleave their appends (e.g. a second message arriving while the first
-# is blocked inside on_ask_question waiting on the user), which corrupts
-# the tool_calls/tool-result pairing in history and surfaces later as a
-# confusing 400 from the backend ("tool message must follow tool_calls").
-# This lock serializes agent.ask() across requests so that can't happen.
-# It does NOT cover /api/chat/answer, which only delivers an answer into a
-# Queue and never touches agent.history, so it can't deadlock against a
-# blocked agent.ask() call holding this lock.
-_agent_lock = Lock()
+# Pending approval prompts: id -> Queue the browser's approve/deny decision is
+# delivered through. Same shape as _pending_questions, and for the same reason:
+# the agent's tool gate is synchronous and runs on the worker thread, so a
+# destructive tool has to block that thread until a human answers. Without this
+# the panel had no approver at all, which - now that the gate fails closed -
+# would refuse every destructive call outright.
+_pending_approvals: dict[str, Queue] = {}
+_pending_approvals_lock = Lock()
+
+# ---------------------------------------------------------------------------
+# Per-conversation sessions
+# ---------------------------------------------------------------------------
+# agent.ask() mutates history plus the per-call approval/question callbacks, so
+# two concurrent turns on ONE agent interleave their appends and corrupt the
+# tool_calls/tool-result pairing (surfacing later as a backend 400, "tool
+# message must follow tool_calls"). The old fix was a single global agent
+# behind a single global lock, which also meant a second tab had to wait for
+# the first conversation's whole turn - including however long it sat blocked
+# waiting on a human to answer an approval prompt.
+#
+# Now each conversation owns an Agent and its own lock. Isolation is per
+# session, so separate conversations run concurrently and still cannot corrupt
+# each other. Requests without a session id share the "default" session, which
+# keeps older clients (and the non-streaming /api/chat path) working unchanged.
+
+_sessions: dict[str, dict] = {}
+_sessions_lock = Lock()
+
+#: Idle sessions kept before the least-recently-used one is dropped. Each Agent
+#: holds a full message history, so an unbounded dict would grow for the life
+#: of the process as the sidebar's conversations pile up.
+SESSION_MAX = 16
+#: Idle seconds after which a session is discarded even under the cap.
+SESSION_TTL = 3600
+
+#: Resources built once and shared by every Agent we construct. All four are
+#: either stateless or explicitly re-entrant:
+#:   tools   - ProjectTools.__post_init__ assigns the class-level
+#:             ProjectTools.active_instance, so a second instance would
+#:             silently take over path resolution; exactly one may exist.
+#:   memory  - lessons and the rolling summary are project-level, not
+#:             per-conversation, so sharing is the correct semantics.
+#:   mcp     - MCPClientManager.start() returns early once its loop thread is
+#:             running, so passing the same manager to each Agent is free.
+#:   hooks   - HookManager.run() builds all its state locally.
+_shared: dict = {}
+
+
+def _new_agent() -> Agent:
+    """Build an Agent for one conversation on top of the shared resources."""
+    return Agent(
+        model=ModelClient(
+            model_name=_shared["model_name"],
+            routing_mode=_shared["routing_mode"],
+            fast_model=_shared["fast_model"],
+            reasoning_model=_shared["reasoning_model"],
+        ),
+        tools=_shared["tools"],
+        skills=_shared["skills"],
+        mode=_shared["mode"],
+        max_context_turns=cfg.max_context_turns,
+        max_iterations=cfg.max_iterations,
+        restrict_to_project=cfg.restrict_to_project,
+        max_auto_skills=cfg.max_auto_skills,
+        skill_prompt_chars=cfg.skill_prompt_chars,
+        mcp=_shared["mcp"],
+        memory=_shared["memory"],
+        compact_threshold=cfg.compact_threshold,
+        hooks=_shared["hooks"],
+    )
+
+
+def _evict_locked(now: float, reserve: int = 0) -> None:
+    """Drop idle sessions. Caller must hold _sessions_lock.
+
+    ``reserve`` is the number of slots the caller is about to consume, so a
+    session created immediately after this call still ends up within the cap -
+    evicting without it leaves the dict one entry over.
+
+    Expired sessions go first, then least-recently-used ones, and only as many
+    as needed: opening one extra conversation must not discard the others. A
+    session whose lock is held is mid-turn - dropping it would pull the Agent
+    out from under a running request - so it is skipped and left to a later
+    call. "default" is never evicted; requests without a session id depend on
+    it always existing.
+    """
+    limit = max(1, SESSION_MAX - reserve)
+
+    for sid, entry in sorted(
+        ((s, e) for s, e in _sessions.items() if s != "default"),
+        key=lambda kv: kv[1]["last_used"],
+    ):
+        if len(_sessions) <= limit:
+            return
+        if entry["lock"].locked():
+            continue
+        if now - entry["last_used"] > SESSION_TTL:
+            _sessions.pop(sid, None)
+
+    for sid, entry in sorted(
+        ((s, e) for s, e in _sessions.items() if s != "default"),
+        key=lambda kv: kv[1]["last_used"],
+    ):
+        if len(_sessions) <= limit:
+            return
+        if entry["lock"].locked():
+            continue
+        _sessions.pop(sid, None)
+
+
+def _request_session() -> dict:
+    """Session for the current request.
+
+    The id may arrive in a JSON body (POST), a ?session_id= query parameter, or
+    an X-Session-Id header - GET endpoints carry no body, and the frontend uses
+    the query/header form for those. Falling back to "default" keeps older
+    clients working unchanged.
+    """
+    payload = None
+    if request.method in ("POST", "PUT", "PATCH"):
+        payload = request.get_json(silent=True)
+    sid = _session_id_from(payload)
+    if sid == "default":
+        raw = (request.args.get("session_id")
+               or request.args.get("conversation_id")
+               or request.headers.get("X-Session-Id")
+               or "")
+        sid = str(raw).strip() or "default"
+    return _session(sid)
+
+
+def _session(session_id: str | None) -> dict:
+    """Return the state dict for one conversation, creating it on first use."""
+    sid = (session_id or "default").strip() or "default"
+    now = time.time()
+    with _sessions_lock:
+        entry = _sessions.get(sid)
+        if entry is None:
+            _evict_locked(now, reserve=1)
+            entry = {"agent": _new_agent(), "lock": Lock(), "autonomous": None,
+                     "session_id": sid, "last_used": now}
+            _sessions[sid] = entry
+        entry["last_used"] = now
+        return entry
+
+
+def _session_id_from(payload: dict | None) -> str:
+    """Session id for a request body, tolerating older clients that omit it."""
+    if not isinstance(payload, dict):
+        return "default"
+    raw = payload.get("session_id") or payload.get("conversation_id") or ""
+    return str(raw).strip() or "default"
 
 
 def _format_question_answers(answers) -> str:
@@ -80,66 +220,78 @@ def _format_question_answers(answers) -> str:
     return "\n\n".join(parts) if parts else "No questions had options; nothing was asked."
 
 def initialize_agent():
-    """Initialize the AI agent"""
+    """Build the resources every conversation shares, then the default session.
+
+    Only genuinely shareable things are built here. Per-conversation state
+    (history, model selection, autonomous wrapper) is created lazily by
+    _session() so a new conversation costs one Agent, not a new MCP server
+    connection or a second ProjectTools.
+    """
     global agent, autonomous, cfg
-    
+
     cfg = load_config()
-    
-    tools = ProjectTools(
-        project_root=cfg.project_root,
-        command_timeout=cfg.command_timeout,
-        include_ignored_files=cfg.include_ignored_files,
-    )
-    
-    model_client = ModelClient(
-        model_name=cfg.model_name,
-        routing_mode=cfg.routing_mode,
-        fast_model=cfg.fast_model,
-        reasoning_model=cfg.reasoning_model,
-    )
-    skill_registry = SkillRegistry(cfg.skills_root) if cfg.skills_root else None
-    
-    memory_path = cfg.memory_path or (cfg.project_root / ".agent_memory.json")
-    agent_memory = AgentMemory.load(memory_path, max_lessons=cfg.memory_max_lessons)
-    
+
     settings_path = cfg.project_root / ".agent" / "settings.json"
     if settings_path.exists():
         with open(settings_path) as f:
             settings = json.load(f)
     else:
         settings = {"hooks": []}
-    
-    hook_manager = HookManager(settings["hooks"], cfg.project_root)
-    
-    agent = Agent(
-        model=model_client,
-        tools=tools,
-        skills=skill_registry,
-        mode=cfg.mode,
-        max_context_turns=cfg.max_context_turns,
-        max_iterations=cfg.max_iterations,
-        max_auto_skills=cfg.max_auto_skills,
-        skill_prompt_chars=cfg.skill_prompt_chars,
-        mcp=MCPClientManager(cfg.mcp_servers, timeout=cfg.request_timeout),
-        memory=agent_memory,
-        compact_threshold=cfg.compact_threshold,
-        hooks=hook_manager,
-    )
-    
-    # Initialize autonomous agent
-    autonomous_config = AutonomousConfig(
-        enable_auto_continuation=True,
-        enable_iteration=True,
-        enable_loops=True,
-        enable_task_decomposition=True,
-        enable_self_correction=True,
-        enable_streaming=True,
-    )
-    autonomous = AutonomousAgent(agent, autonomous_config)
-    
+
+    memory_path = cfg.memory_path or (cfg.project_root / ".agent_memory.json")
+
+    _shared.update({
+        # Exactly one ProjectTools may exist: its __post_init__ overwrites the
+        # class-level active_instance that cli.py resolves paths through.
+        "tools": ProjectTools(
+            project_root=cfg.project_root,
+            command_timeout=cfg.command_timeout,
+            include_ignored_files=cfg.include_ignored_files,
+            restrict_to_project=cfg.restrict_to_project,
+        ),
+        "skills": SkillRegistry(cfg.skills_root) if cfg.skills_root else None,
+        "memory": AgentMemory.load(memory_path, max_lessons=cfg.memory_max_lessons),
+        "hooks": HookManager(settings["hooks"], cfg.project_root),
+        "mcp": MCPClientManager(cfg.mcp_servers, timeout=cfg.request_timeout),
+        # Seed values for the per-session ModelClients.
+        "model_name": cfg.model_name,
+        "routing_mode": cfg.routing_mode,
+        "fast_model": cfg.fast_model,
+        "reasoning_model": cfg.reasoning_model,
+        "mode": cfg.mode,
+    })
+
+    with _sessions_lock:
+        _sessions.clear()
+
+    default = _session("default")
+    # Keep the module-level names bound to the default session so the
+    # auxiliary endpoints (/api/skills, /api/memory, /api/changes, upload
+    # ingestion, the autonomous commands) do not each need a session lookup.
+    agent = default["agent"]
+    autonomous = _autonomous("default")
+
     print(f"✓ Agent initialized with model: {cfg.model_name}")
     print(f"✓ Project root: {cfg.project_root}")
     print(f"✓ Mode: {cfg.mode}")
+
+
+def _autonomous(session_id: str):
+    """Autonomous wrapper for a session, built on that session's Agent."""
+    entry = _session(session_id)
+    if entry["autonomous"] is None:
+        entry["autonomous"] = AutonomousAgent(
+            entry["agent"],
+            AutonomousConfig(
+                enable_auto_continuation=True,
+                enable_iteration=True,
+                enable_loops=True,
+                enable_task_decomposition=True,
+                enable_self_correction=True,
+                enable_streaming=True,
+            ),
+        )
+    return entry["autonomous"]
 
 @app.route('/')
 def index():
@@ -157,18 +309,17 @@ def serve_static(path):
 
 @app.route('/api/chat', methods=['POST'])
 def chat():
-    """Handle chat requests"""
-    global agent
-    
+    """Handle chat requests (non-streaming; one session per conversation)."""
     try:
-        data = request.json
+        data = request.json or {}
         message = data.get('message', '')
         mode = data.get('mode', 'claude-code')
-        history = data.get('history', [])
-        settings = data.get('settings', {})
-        
+
         if not message:
             return jsonify({'error': 'No message provided'}), 400
+
+        session = _session(_session_id_from(data))
+        agent = session["agent"]
 
         # Switch mode if needed
         if mode != agent.mode:
@@ -179,14 +330,16 @@ def chat():
 
         # Get response from agent
         try:
-            with _agent_lock:
+            # Per-session lock only: another conversation's turn must not
+            # queue behind this one.
+            with session["lock"]:
                 response = agent.ask(message)
         except Exception as agent_error:
             print(f"Agent error: {agent_error}")
             import traceback
             traceback.print_exc()
             response = f"Sorry, I encountered an error: {str(agent_error)}"
-        
+
         return jsonify({
             'response': response,
             'mode': agent.mode,
@@ -201,16 +354,20 @@ def chat():
 
 @app.route('/api/chat/stream', methods=['POST'])
 def chat_stream():
-    """Handle streaming chat requests"""
-    global agent
-    
+    """Handle streaming chat requests (one session per conversation)."""
     try:
-        data = request.json
+        data = request.json or {}
         message = data.get('message', '')
         mode = data.get('mode', 'claude-code')
-        
+
         if not message:
             return jsonify({'error': 'No message provided'}), 400
+
+        # Resolved here, in request scope, so the worker thread closes over
+        # this conversation's agent and lock rather than a module global.
+        session = _session(_session_id_from(data))
+        agent = session["agent"]
+        session_lock = session["lock"]
 
         # Switch mode if needed
         if mode != agent.mode:
@@ -261,15 +418,47 @@ def chat_stream():
                     with _pending_questions_lock:
                         _pending_questions.pop(qid, None)
 
+            def on_approval(name, detail):
+                """
+                Approval callback for destructive/mutating tools: pushes an
+                approval event to the browser and blocks this worker thread
+                until /api/chat/approve delivers a yes/no.
+
+                Denying on timeout is the only safe default - a prompt nobody
+                answered is not consent, and silently proceeding is exactly the
+                fail-open behaviour this callback exists to remove.
+                """
+                aid = uuid.uuid4().hex
+                decision_queue = Queue()
+                with _pending_approvals_lock:
+                    _pending_approvals[aid] = decision_queue
+                events.put({
+                    'type': 'approval',
+                    'id': aid,
+                    'tool': name,
+                    'detail': detail,
+                })
+                try:
+                    return bool(decision_queue.get(timeout=600))
+                except Empty:
+                    return False
+                finally:
+                    with _pending_approvals_lock:
+                        _pending_approvals.pop(aid, None)
+
             def worker():
                 try:
-                    # Held for the whole agent.ask() call, including any
-                    # time blocked inside on_ask_question waiting on the
-                    # user — see _agent_lock's comment above. A second
-                    # request (another message, another tab) simply waits
-                    # its turn here instead of corrupting shared history.
-                    with _agent_lock:
-                        reply = agent.ask(message, on_token=on_token, on_ask_question=on_ask_question)
+                    # Held for the whole agent.ask() call, including any time
+                    # blocked inside a callback waiting on the user. Scoped to
+                    # this conversation: another conversation's turn runs
+                    # concurrently instead of queueing behind this one.
+                    with session_lock:
+                        reply = agent.ask(
+                            message,
+                            on_token=on_token,
+                            on_ask_question=on_ask_question,
+                            on_approval=on_approval,
+                        )
                     events.put({'type': 'done', 'reply': reply})
                 except Exception as exc:
                     events.put({'type': 'error', 'message': str(exc)})
@@ -299,6 +488,8 @@ def chat_stream():
                         streamed_any = True
                         yield f"data: {json.dumps(item)}\n\n"
                     elif kind == 'ask_question':
+                        yield f"data: {json.dumps(item)}\n\n"
+                    elif kind == 'approval':
                         yield f"data: {json.dumps(item)}\n\n"
                     elif kind == 'done':
                         final_reply = item.get('reply') or ''
@@ -362,7 +553,35 @@ def chat_answer():
         print(f"Error in chat_answer: {e}")
         return jsonify({'error': str(e)}), 500
 
-def _ingest_upload(path: Path) -> str:
+
+@app.route('/api/chat/approve', methods=['POST'])
+def chat_approve():
+    """
+    Deliver the user's yes/no for a pending approval prompt (sent to the
+    browser as an 'approval' SSE event) back to the worker thread blocked in
+    on_approval(), unblocking it so the agent can either run or refuse the
+    tool call.
+
+    Body: {"id": "<approval id from the SSE event>", "approved": bool}
+    """
+    try:
+        data = request.json or {}
+        aid = data.get('id')
+        approved = bool(data.get('approved'))
+
+        with _pending_approvals_lock:
+            decision_queue = _pending_approvals.get(aid)
+
+        if not aid or decision_queue is None:
+            return jsonify({'error': 'Unknown or already-answered approval id'}), 404
+
+        decision_queue.put(approved)
+        return jsonify({'success': True})
+    except Exception as e:
+        print(f"Error in chat_approve: {e}")
+        return jsonify({'error': str(e)}), 500
+
+def _ingest_upload(path: Path, agent) -> str:
     """Turn an uploaded file into the text block injected into the chat."""
     ext = path.suffix.lower()
     if ext in IMAGE_EXTS:
@@ -395,7 +614,8 @@ def _ingest_upload(path: Path) -> str:
 @app.route('/api/upload', methods=['POST'])
 def upload():
     """Handle a file attachment from the "+" / paperclip buttons."""
-    global agent, cfg
+    global cfg
+    agent = _request_session()["agent"]
 
     uploaded_file = request.files.get('file')
     if uploaded_file is None or not uploaded_file.filename:
@@ -408,7 +628,7 @@ def upload():
         dest = uploads_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
         uploaded_file.save(dest)
 
-        block = _ingest_upload(dest)
+        block = _ingest_upload(dest, agent)
         return jsonify({
             'filename': safe_name,
             'block': f"[Uploaded file: {safe_name}]\n{block}",
@@ -421,8 +641,13 @@ def upload():
 
 @app.route('/api/autonomous/<command>', methods=['POST'])
 def autonomous_command(command):
-    """Handle autonomous commands"""
-    global agent, autonomous
+    """Handle autonomous commands for the calling conversation."""
+    session = _request_session()
+    agent = session["agent"]
+    # Must be this session's wrapper, not the default one: the wrapper holds
+    # a reference to its own Agent, so a mismatched pair would run the
+    # autonomous loop against the wrong conversation.
+    autonomous = _autonomous(session["session_id"])
 
     try:
         data = request.json
@@ -495,7 +720,7 @@ def autonomous_command(command):
 @app.route('/api/modes', methods=['GET'])
 def get_modes():
     """Get available agent modes"""
-    global agent
+    agent = _request_session()["agent"]
     
     try:
         return jsonify({
@@ -508,7 +733,7 @@ def get_modes():
 @app.route('/api/mode', methods=['POST'])
 def set_mode():
     """Set agent mode"""
-    global agent
+    agent = _request_session()["agent"]
     
     try:
         data = request.json
@@ -532,7 +757,7 @@ def set_mode():
 @app.route('/api/skills', methods=['GET'])
 def get_skills():
     """Get available skills"""
-    global agent
+    agent = _request_session()["agent"]
     
     try:
         if not agent.skills:
@@ -554,7 +779,7 @@ def get_skills():
 @app.route('/api/memory', methods=['GET'])
 def get_memory():
     """Get agent memory"""
-    global agent
+    agent = _request_session()["agent"]
     
     try:
         return jsonify({
@@ -567,7 +792,7 @@ def get_memory():
 @app.route('/api/changes', methods=['GET'])
 def get_changes():
     """Get file changes made by agent"""
-    global agent
+    agent = _request_session()["agent"]
     
     try:
         changes = [
@@ -597,7 +822,7 @@ def health():
 @app.route('/api/models', methods=['GET'])
 def get_models():
     """Get available models"""
-    global agent
+    agent = _request_session()["agent"]
 
     try:
         if hasattr(agent.model, 'list_available_models'):
@@ -615,7 +840,7 @@ def get_models():
 @app.route('/api/model', methods=['POST'])
 def set_model():
     """Switch the active chat model"""
-    global agent
+    agent = _request_session()["agent"]
 
     try:
         data = request.json
@@ -624,10 +849,14 @@ def set_model():
         if not model_name:
             return jsonify({'error': 'No model provided'}), 400
 
-        agent.model.model_name = model_name
+        # select_model, not a bare assignment: under relay/hybrid routing
+        # model_name is never consulted, so assigning it alone leaves the
+        # configured fast model answering every turn.
+        agent.model.select_model(model_name)
 
         return jsonify({
             'model': agent.model.model_name,
+            'routing_mode': agent.model.routing_mode,
             'success': True,
         })
     except Exception as e:
@@ -637,6 +866,7 @@ def set_model():
 def get_config():
     """Get current configuration"""
     global cfg
+    agent = _request_session()["agent"]
     
     try:
         return jsonify({
@@ -655,15 +885,14 @@ def get_config():
 @app.route('/api/clear', methods=['POST'])
 def clear_chat():
     """
-    Reset the shared agent's conversation history. There is only one
-    global `agent` instance for the whole server process; the sidebar's
-    separate "conversations" are a frontend/localStorage concept only
-    and were never reflected server-side, so switching or creating a
-    conversation left old history (and anything the model had said
-    about itself) bleeding into the next one. Call this whenever the
-    frontend starts or switches to a conversation.
+    Reset this conversation's history.
+
+    Each conversation owns its own Agent now, so switching conversations in
+    the sidebar no longer bleeds one chat's history into the next at the
+    server level. This clears the current session's history, which is what
+    the "new chat" button needs when it reuses an existing session id.
     """
-    global agent
+    agent = _request_session()["agent"]
 
     try:
         dropped = agent.clear_history()
@@ -674,7 +903,7 @@ def clear_chat():
 @app.route('/api/routing', methods=['POST'])
 def set_routing():
     """Switch between single-model, hybrid (fast/reasoning), and relay (reasoning drafts, fast finalizes) routing."""
-    global agent
+    agent = _request_session()["agent"]
 
     try:
         data = request.json or {}
@@ -687,8 +916,10 @@ def set_routing():
             model_name = (data.get('model') or '').strip()
             if not model_name:
                 return jsonify({'error': 'No model provided'}), 400
+            # select_model also refreshes last_routed_model, so /routing and
+            # routing_context report the model that actually answers.
+            agent.model.select_model(model_name)
             agent.model.routing_mode = 'single'
-            agent.model.model_name = model_name
         else:
             fast_model = (data.get('fast_model') or '').strip()
             reasoning_model = (data.get('reasoning_model') or '').strip()

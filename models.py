@@ -14,6 +14,41 @@ from requests.exceptions import ChunkedEncodingError
 OLLAMA_BASE_URL = "http://localhost:11434"
 ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 
+#: HTTP statuses worth retrying: transient conditions or rate limits, not a
+#: malformed request. 400/401/403/404 are deliberately absent - retrying a bad
+#: request just wastes time and delays the error the caller needs to see.
+RETRYABLE_STATUSES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+
+#: How many times a backend call is attempted before the failure is surfaced.
+DEFAULT_MAX_RETRIES = 3
+
+
+def tag_finish(message: Dict[str, Any], reason: Any) -> Dict[str, Any]:
+    """Record why a backend stopped generating, under a private key.
+
+    The key starts with an underscore on purpose: the agent loop pops it right
+    after the call. A tool-calling reply is appended to history and sent back
+    on the next request, and strict chat APIs reject unknown keys on a stored
+    message, so the tag must never survive into history.
+    """
+    if reason:
+        message["_finish_reason"] = str(reason)
+    return message
+
+
+def mark_retryable(error: Dict[str, Any], status: Any) -> Dict[str, Any]:
+    """Tag an error message with whether the caller should try again.
+
+    Backends here never raise: ``_post_chat`` turns every failure into an
+    ordinary assistant message so one bad call cannot kill the loop. That is
+    good for robustness but it erased the signal a retry needs - the HTTP
+    status was popped and discarded, so the loop could not tell a 429 from a
+    typo. Carrying one extra key restores it without changing the message
+    shape anything else depends on.
+    """
+    error["_retryable"] = status in RETRYABLE_STATUSES
+    return error
+
 _COMPLEXITY_HINTS = (
     "analyze", "architecture", "debug", "design", "diagnose", "explain why",
     "implement", "investigate", "optimize", "plan", "reason", "refactor",
@@ -25,6 +60,7 @@ def _stream_ollama_response(response, on_delta: Callable[[str], None]) -> Dict[s
     """Consume Ollama's newline-delimited streaming chat response."""
     content: list[str] = []
     tool_calls = None
+    finish_reason = None
     try:
         for raw_line in response.iter_lines(decode_unicode=True):
             if not raw_line:
@@ -43,6 +79,7 @@ def _stream_ollama_response(response, on_delta: Callable[[str], None]) -> Dict[s
                 if message.get("tool_calls"):
                     tool_calls = message["tool_calls"]
                 if chunk.get("done"):
+                    finish_reason = chunk.get("done_reason")
                     break
             except json.JSONDecodeError as e:
                 print(f"Warning: Failed to parse line: {line[:100]}")
@@ -57,7 +94,7 @@ def _stream_ollama_response(response, on_delta: Callable[[str], None]) -> Dict[s
     result = {"role": "assistant", "content": "".join(content)}
     if tool_calls:
         result["tool_calls"] = tool_calls
-    return result
+    return tag_finish(result, finish_reason)
 
 
 def _stream_chat_completions_response(response, on_delta: Callable[[str], None]) -> Dict[str, Any]:
@@ -65,6 +102,7 @@ def _stream_chat_completions_response(response, on_delta: Callable[[str], None])
     content: list[str] = []
     tool_calls: dict[int, Dict[str, Any]] = {}
     full_message: Dict[str, Any] | None = None
+    finish_reason = None
 
     try:
         for raw_line in response.iter_lines(decode_unicode=True):
@@ -101,6 +139,8 @@ def _stream_chat_completions_response(response, on_delta: Callable[[str], None])
                 continue
             choice = choices[0]
             delta = choice.get("delta") or {}
+            if choice.get("finish_reason"):
+                finish_reason = choice["finish_reason"]
             if choice.get("message"):
                 full_message = choice["message"]
                 text = full_message.get("content") or ""
@@ -164,7 +204,7 @@ def _stream_chat_completions_response(response, on_delta: Callable[[str], None])
                 },
             }
         result["tool_calls"] = [_normalise_call(call) for call in calls]
-    return result
+    return tag_finish(result, finish_reason)
 
 # Backend detection helpers
 def _is_anthropic_model(model_name: str) -> bool:
@@ -331,7 +371,8 @@ class _OllamaBackend:
             finally:
                 resp.close()
         data = resp.json()
-        return data.get("message") or {"role": "assistant", "content": ""}
+        message = data.get("message") or {"role": "assistant", "content": ""}
+        return tag_finish(message, data.get("done_reason"))
 
 
 # Generic chat/completions backend (works with CommandCode AI, Together,
@@ -359,6 +400,7 @@ class _ChatCompletionsBackend:
         if not choices:
             return {"role": "assistant", "content": ""}
 
+        finish_reason = choices[0].get("finish_reason")
         msg = choices[0].get("message", {})
         tool_calls = msg.get("tool_calls")
         if tool_calls:
@@ -385,12 +427,17 @@ class _ChatCompletionsBackend:
                         "arguments": arguments,
                     }
                 })
-            return {
-                "role": "assistant",
-                "content": msg.get("content") or "",
-                "tool_calls": normalised,
-            }
-        return {"role": "assistant", "content": msg.get("content") or ""}
+            return tag_finish(
+                {
+                    "role": "assistant",
+                    "content": msg.get("content") or "",
+                    "tool_calls": normalised,
+                },
+                finish_reason,
+            )
+        return tag_finish(
+            {"role": "assistant", "content": msg.get("content") or ""}, finish_reason
+        )
 
     def _post_chat(self, payload: Dict[str, Any], headers: Dict[str, str], stream: bool):
         try:
@@ -405,13 +452,22 @@ class _ChatCompletionsBackend:
             if exc.response is not None and exc.response.text:
                 details += f"\nBackend response: {exc.response.text[:1000]}"
             status = exc.response.status_code if exc.response is not None else None
-            return None, {
-                "role": "assistant",
-                "content": f"[{self.label} error] {details}",
-                "_status": status,
-            }
+            return None, mark_retryable(
+                {
+                    "role": "assistant",
+                    "content": f"[{self.label} error] {details}",
+                    "_status": status,
+                },
+                status,
+            )
         except Exception as exc:
-            return None, {"role": "assistant", "content": f"[{self.label} error] {exc}"}
+            # A connection reset or timeout has no status at all, which is the
+            # most retryable case of all. Mark it explicitly rather than
+            # leaving the key absent, so the loop's check is a simple truth test.
+            return None, mark_retryable(
+                {"role": "assistant", "content": f"[{self.label} error] {exc}"},
+                503,
+            )
 
     def chat(
         self,
@@ -963,9 +1019,19 @@ class _AnthropicBackend:
             details = str(exc)
             if exc.response is not None and exc.response.text:
                 details += f"\nBackend response: {exc.response.text[:1000]}"
-            return {"role": "assistant", "content": f"[Anthropic error] {details}"}
+            status = exc.response.status_code if exc.response is not None else None
+            return mark_retryable(
+                {
+                    "role": "assistant",
+                    "content": f"[Anthropic error] {details}",
+                    "_status": status,
+                },
+                status,
+            )
         except Exception as exc:
-            return {"role": "assistant", "content": f"[Anthropic error] {exc}"}
+            return mark_retryable(
+                {"role": "assistant", "content": f"[Anthropic error] {exc}"}, 503
+            )
         
         if on_delta:
             # Handle streaming
@@ -1003,9 +1069,9 @@ class _AnthropicBackend:
         
         if tool_calls:
             result["tool_calls"] = tool_calls
-        
-        return result
-    
+
+        return tag_finish(result, data.get("stop_reason"))
+
     def _stream_anthropic_response(
         self,
         response,
@@ -1014,7 +1080,8 @@ class _AnthropicBackend:
         """Handle Anthropic streaming response"""
         content = []
         tool_calls = []
-        
+        stop_reason = None
+
         try:
             for raw_line in response.iter_lines(decode_unicode=True):
                 if not raw_line:
@@ -1037,8 +1104,10 @@ class _AnthropicBackend:
                     continue
                 
                 event_type = event.get("type")
-                
-                if event_type == "content_block_delta":
+
+                if event_type == "message_delta":
+                    stop_reason = (event.get("delta") or {}).get("stop_reason") or stop_reason
+                elif event_type == "content_block_delta":
                     delta = event.get("delta", {})
                     if delta.get("type") == "text_delta":
                         text = delta.get("text", "")
@@ -1069,11 +1138,11 @@ class _AnthropicBackend:
             "role": "assistant",
             "content": "".join(content)
         }
-        
+
         if tool_calls:
             result["tool_calls"] = tool_calls
-        
-        return result
+
+        return tag_finish(result, stop_reason)
 
 
 # Unified ModelClient (auto-selects backend)
@@ -1146,7 +1215,15 @@ class ModelClient:
         deciding whether to run the reasoning-then-fast relay for this
         turn, or just use the fast model like a simple hybrid turn would).
         """
-        if self.routing_mode.strip().lower() not in {"hybrid", "relay"}:
+        mode = self.routing_mode.strip().lower()
+        if mode not in {"hybrid", "relay"}:
+            self.last_routed_model = self.model_name
+            return self.model_name
+
+        # Routing only makes sense when there is something to route between.
+        # With neither fast_model nor reasoning_model set, model_name is the
+        # only model there is - use it instead of handing a backend "".
+        if not self.fast_model.strip() and not self.reasoning_model.strip():
             self.last_routed_model = self.model_name
             return self.model_name
 
@@ -1342,6 +1419,29 @@ class ModelClient:
             timeout=self.timeout,
             reasoning=self.reasoning,
         )
+
+    def select_model(self, model_name: str) -> None:
+        """Switch to ``model_name`` as the model that actually answers.
+
+        Setting ``model_name`` alone is not enough. Under ``hybrid``/``relay``
+        routing, :meth:`_route_model` picks between ``fast_model`` and
+        ``reasoning_model`` and never consults ``model_name`` - so a bare
+        assignment would leave every turn going to whatever those two named,
+        and switching to an Ollama or DeepSeek model would silently do
+        nothing.
+
+        An explicit selection therefore collapses routing to ``single``: the
+        user named one model, so one model is what runs. Choosing a model and
+        having a different one answer is worse than ignoring the routing
+        preference.
+        """
+        chosen = (model_name or "").strip()
+        if not chosen:
+            return
+        self.model_name = chosen
+        if self.routing_mode.strip().lower() in {"hybrid", "relay"}:
+            self.routing_mode = "single"
+        self.last_routed_model = chosen
 
     def chat(
         self,
