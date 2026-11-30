@@ -1,0 +1,3 @@
+# Launchers must keep their native line endings whatever core.autocrlf says.
+*.sh text eol=lf
+*.bat text eol=crlf

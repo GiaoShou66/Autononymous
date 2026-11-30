@@ -56,7 +56,29 @@ _COMPLEXITY_HINTS = (
 )
 
 
-def _stream_ollama_response(response, on_delta: Callable[[str], None]) -> Dict[str, Any]:
+def _announce_ready_tool_call(
+    on_tool_call_ready: Callable[[Dict[str, Any]], None] | None,
+    call: Dict[str, Any],
+) -> None:
+    """Tell the caller a tool call's arguments are complete.
+
+    The callback starts safe calls early, overlapping the rest of the stream.
+    A callback that raises must not kill the stream: the call will simply run
+    the normal way once the reply is finished.
+    """
+    if on_tool_call_ready is None:
+        return
+    try:
+        on_tool_call_ready(call)
+    except Exception as exc:
+        print(f"Warning: on_tool_call_ready callback error: {exc}")
+
+
+def _stream_ollama_response(
+    response,
+    on_delta: Callable[[str], None],
+    on_tool_call_ready: Callable[[Dict[str, Any]], None] | None = None,
+) -> Dict[str, Any]:
     """Consume Ollama's newline-delimited streaming chat response."""
     content: list[str] = []
     tool_calls = None
@@ -78,6 +100,8 @@ def _stream_ollama_response(response, on_delta: Callable[[str], None]) -> Dict[s
                         print(f"Warning: on_delta callback error: {delta_err}")
                 if message.get("tool_calls"):
                     tool_calls = message["tool_calls"]
+                    for call in tool_calls:
+                        _announce_ready_tool_call(on_tool_call_ready, call)
                 if chunk.get("done"):
                     finish_reason = chunk.get("done_reason")
                     break
@@ -97,12 +121,36 @@ def _stream_ollama_response(response, on_delta: Callable[[str], None]) -> Dict[s
     return tag_finish(result, finish_reason)
 
 
-def _stream_chat_completions_response(response, on_delta: Callable[[str], None]) -> Dict[str, Any]:
+def _stream_chat_completions_response(
+    response,
+    on_delta: Callable[[str], None],
+    on_tool_call_ready: Callable[[Dict[str, Any]], None] | None = None,
+) -> Dict[str, Any]:
     """Consume a chat/completions-style SSE stream, including streamed function calls."""
     content: list[str] = []
     tool_calls: dict[int, Dict[str, Any]] = {}
+    # Indexes whose arguments have already been announced as complete, so a
+    # call is never handed to the caller twice.
+    announced: set[int] = set()
     full_message: Dict[str, Any] | None = None
     finish_reason = None
+
+    def _announce_if_complete(index: int) -> None:
+        """Announce a streamed call once its arguments parse as JSON."""
+        if index in announced or on_tool_call_ready is None:
+            return
+        call = tool_calls.get(index)
+        if not call:
+            return
+        arguments = (call.get("function") or {}).get("arguments") or ""
+        if not arguments.strip():
+            return
+        try:
+            json.loads(arguments)
+        except json.JSONDecodeError:
+            return  # still arriving; the next chunk may finish it
+        announced.add(index)
+        _announce_ready_tool_call(on_tool_call_ready, call)
 
     try:
         for raw_line in response.iter_lines(decode_unicode=True):
@@ -130,6 +178,8 @@ def _stream_chat_completions_response(response, on_delta: Callable[[str], None])
                     on_delta(text)
                 if message.get("tool_calls"):
                     full_message = message
+                    for call in message["tool_calls"]:
+                        _announce_ready_tool_call(on_tool_call_ready, call)
                 if event.get("done"):
                     break
                 continue
@@ -149,6 +199,7 @@ def _stream_chat_completions_response(response, on_delta: Callable[[str], None])
                     on_delta(text)
                 for index, call in enumerate(full_message.get("tool_calls") or []):
                     tool_calls[index] = call
+                    _announce_if_complete(index)
             text = delta.get("content") or ""
             if isinstance(text, str) and text:
                 content.append(text)
@@ -170,6 +221,7 @@ def _stream_chat_completions_response(response, on_delta: Callable[[str], None])
                     target["function"]["name"] += function["name"]
                 if function.get("arguments"):
                     target["function"]["arguments"] += function["arguments"]
+                _announce_if_complete(index)
     except ChunkedEncodingError as e:
         print(f"Stream chunked encoding error: {e}")
     except Exception as e:
@@ -305,6 +357,7 @@ class _OllamaBackend:
         messages: List[Dict[str, Any]],
         tools: List[Dict[str, Any]] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_tool_call_ready: Callable[[Dict[str, Any]], None] | None = None,
     ) -> Dict[str, Any]:
         model_name = self._resolve_model_name()
         
@@ -354,7 +407,7 @@ class _OllamaBackend:
                     resp.raise_for_status()
                     if on_delta:
                         try:
-                            return _stream_ollama_response(resp, on_delta)
+                            return _stream_ollama_response(resp, on_delta, on_tool_call_ready)
                         finally:
                             resp.close()
                     data = resp.json()
@@ -367,7 +420,7 @@ class _OllamaBackend:
 
         if on_delta:
             try:
-                return _stream_ollama_response(resp, on_delta)
+                return _stream_ollama_response(resp, on_delta, on_tool_call_ready)
             finally:
                 resp.close()
         data = resp.json()
@@ -391,9 +444,19 @@ class _ChatCompletionsBackend:
     api_key: str = ""
     timeout: int = 300
     label: str = "Chat-completions"
+    # Hosted gateways reject anonymous calls, so a missing key short-circuits
+    # with a clear error instead of a confusing 401. Local servers (llama.cpp,
+    # Strata) run keyless by default and set this False.
+    requires_api_key: bool = True
 
     def _chat_endpoint(self) -> str:
         return f"{self.base_url.rstrip('/')}/chat/completions"
+
+    def _auth_headers(self) -> Dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
 
     def _message_from_chat_completions_json(self, data: Dict[str, Any]) -> Dict[str, Any]:
         choices = data.get("choices", [])
@@ -474,17 +537,15 @@ class _ChatCompletionsBackend:
         messages: List[Dict[str, Any]],
         tools: List[Dict[str, Any]] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_tool_call_ready: Callable[[Dict[str, Any]], None] | None = None,
     ) -> Dict[str, Any]:
-        if not self.api_key:
+        if self.requires_api_key and not self.api_key:
             return {
                 "role": "assistant",
                 "content": f"[{self.label}] No API key found for this backend.",
             }
 
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = self._auth_headers()
         payload: Dict[str, Any] = {
             "model": self.model_name,
             "messages": messages,
@@ -512,7 +573,7 @@ class _ChatCompletionsBackend:
 
         if on_delta:
             try:
-                streamed = _stream_chat_completions_response(resp, on_delta)
+                streamed = _stream_chat_completions_response(resp, on_delta, on_tool_call_ready)
             except ChunkedEncodingError as exc:
                 print(f"Stream chunked encoding error: {exc}")
                 streamed = {"role": "assistant", "content": ""}
@@ -707,6 +768,7 @@ class _PollinationsBackend(_ChatCompletionsBackend):
         messages: List[Dict[str, Any]],
         tools: List[Dict[str, Any]] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_tool_call_ready: Callable[[Dict[str, Any]], None] | None = None,
     ) -> Dict[str, Any]:
         # Pollinations works anonymously — skip _ChatCompletionsBackend's
         # "No API key" short-circuit and send an Authorization header only
@@ -738,7 +800,7 @@ class _PollinationsBackend(_ChatCompletionsBackend):
 
         if on_delta:
             try:
-                streamed = _stream_chat_completions_response(resp, on_delta)
+                streamed = _stream_chat_completions_response(resp, on_delta, on_tool_call_ready)
             except ChunkedEncodingError as exc:
                 print(f"Stream chunked encoding error: {exc}")
                 streamed = {"role": "assistant", "content": ""}
@@ -821,6 +883,7 @@ class _CloudflareBackend(_ChatCompletionsBackend):
         messages: List[Dict[str, Any]],
         tools: List[Dict[str, Any]] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_tool_call_ready: Callable[[Dict[str, Any]], None] | None = None,
     ) -> Dict[str, Any]:
         if not os.getenv("CLOUDFLARE_ACCOUNT_ID", ""):
             return {
@@ -830,7 +893,7 @@ class _CloudflareBackend(_ChatCompletionsBackend):
                     "build the base URL for this backend."
                 ),
             }
-        return super().chat(messages, tools=tools, on_delta=on_delta)
+        return super().chat(messages, tools=tools, on_delta=on_delta, on_tool_call_ready=on_tool_call_ready)
 
 
 def _is_ollama_cloud_model(model_name: str) -> bool:
@@ -918,6 +981,94 @@ class _LMArenaBackend(_ChatCompletionsBackend):
     label: str = "lmarena2api backend"
 
 
+# Both llama.cpp's llama-server and Strata default to port 8080. Run one of
+# them elsewhere (and point its *_BASE_URL there) if you use both at once.
+LOCAL_SERVER_DEFAULT_URL = "http://127.0.0.1:8080/v1"
+_LLAMACPP_PREFIXES = ("llamacpp:", "llama.cpp:", "llama-cpp:")
+
+
+def _is_llamacpp_model(model_name: str) -> bool:
+    """Return True if model_name starts with 'llamacpp:' (or 'llama.cpp:' / 'llama-cpp:')."""
+    return model_name.lower().startswith(_LLAMACPP_PREFIXES)
+
+
+@dataclass
+class _LlamaCppBackend(_ChatCompletionsBackend):
+    """
+    llama.cpp's bundled server (llama-server), which exposes an
+    OpenAI-compatible /v1/chat/completions endpoint for a local GGUF model.
+
+    Start it with e.g.:
+        llama-server -m model.gguf --jinja --port 8080
+    --jinja is required for tool calling: without it llama-server ignores
+    the "tools" field, and the agent can only chat, not act.
+
+    Trigger with model_name "llamacpp:<model-id>". llama-server serves
+    whichever model it loaded and ignores the id unless it runs in
+    multi-model router mode, so "llamacpp:local" works fine.
+
+    LLAMACPP_BASE_URL overrides the API root (default
+    http://127.0.0.1:8080/v1). LLAMACPP_API_KEY is only needed if the
+    server was started with --api-key.
+    """
+    base_url: str = field(
+        default_factory=lambda: os.getenv("LLAMACPP_BASE_URL", LOCAL_SERVER_DEFAULT_URL)
+    )
+    api_key: str = field(default_factory=lambda: os.getenv("LLAMACPP_API_KEY", ""))
+    label: str = "llama.cpp backend"
+    requires_api_key: bool = False
+
+
+def _is_strata_model(model_name: str) -> bool:
+    """Return True if model_name starts with the 'strata:' prefix."""
+    return model_name.lower().startswith("strata:")
+
+
+@dataclass
+class _StrataBackend(_ChatCompletionsBackend):
+    """
+    Strata, an open-source local inference engine that runs large GGUF
+    models on consumer GPUs and serves an OpenAI-compatible API (default
+    http://127.0.0.1:8080/v1).
+
+    Trigger with model_name "strata:<model-id>" — use whatever id the
+    server's GET /v1/models reports.
+
+    STRATA_BASE_URL overrides the API root. STRATA_API_KEY is only needed
+    if the server was started with --api-key (do that whenever it is bound
+    to anything other than localhost).
+    """
+    base_url: str = field(
+        default_factory=lambda: os.getenv("STRATA_BASE_URL", LOCAL_SERVER_DEFAULT_URL)
+    )
+    api_key: str = field(default_factory=lambda: os.getenv("STRATA_API_KEY", ""))
+    label: str = "Strata backend"
+    requires_api_key: bool = False
+
+
+def _list_local_server_models(backend: _ChatCompletionsBackend, prefix: str) -> List[str]:
+    """Ask a local OpenAI-compatible server for its loaded models, prefixed.
+
+    A short timeout keeps model listing snappy when the server isn't running;
+    a refused connection on localhost fails immediately anyway.
+    """
+    try:
+        resp = requests.get(
+            f"{backend.base_url.rstrip('/')}/models",
+            headers=backend._auth_headers(),
+            timeout=1.5,
+        )
+        if resp.status_code != 200:
+            return []
+        return [
+            f"{prefix}{item['id']}"
+            for item in resp.json().get("data", [])
+            if isinstance(item, dict) and item.get("id")
+        ]
+    except Exception:
+        return []
+
+
 @dataclass
 class _AnthropicBackend:
     """
@@ -942,6 +1093,7 @@ class _AnthropicBackend:
         messages: List[Dict[str, Any]],
         tools: List[Dict[str, Any]] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_tool_call_ready: Callable[[Dict[str, Any]], None] | None = None,
     ) -> Dict[str, Any]:
         if not self.api_key:
             return {
@@ -1036,7 +1188,7 @@ class _AnthropicBackend:
         if on_delta:
             # Handle streaming
             try:
-                return self._stream_anthropic_response(resp, on_delta)
+                return self._stream_anthropic_response(resp, on_delta, on_tool_call_ready)
             finally:
                 resp.close()
         
@@ -1075,7 +1227,8 @@ class _AnthropicBackend:
     def _stream_anthropic_response(
         self,
         response,
-        on_delta: Callable[[str], None]
+        on_delta: Callable[[str], None],
+        on_tool_call_ready: Callable[[Dict[str, Any]], None] | None = None,
     ) -> Dict[str, Any]:
         """Handle Anthropic streaming response"""
         content = []
@@ -1086,23 +1239,23 @@ class _AnthropicBackend:
             for raw_line in response.iter_lines(decode_unicode=True):
                 if not raw_line:
                     continue
-                
+
                 line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
                 line = line.strip()
-                
+
                 if not line.startswith("data: "):
                     continue
-                
+
                 data_str = line[6:]  # Remove "data: " prefix
-                
+
                 if data_str == "[DONE]":
                     break
-                
+
                 try:
                     event = json.loads(data_str)
                 except json.JSONDecodeError:
                     continue
-                
+
                 event_type = event.get("type")
 
                 if event_type == "message_delta":
@@ -1117,7 +1270,20 @@ class _AnthropicBackend:
                                 on_delta(text)
                             except Exception as delta_err:
                                 print(f"Warning: on_delta callback error: {delta_err}")
-                
+                    elif delta.get("type") == "input_json_delta" and tool_calls:
+                        # Tool arguments arrive as JSON fragments addressed by
+                        # content block index. They belong to the most recently
+                        # opened tool_use block.
+                        fragment = delta.get("partial_json") or ""
+                        tool_calls[-1]["function"]["arguments"] += fragment
+                elif event_type == "content_block_stop" and tool_calls:
+                    # The block just closed is a tool call only when the last
+                    # thing opened was one; a trailing text block must not
+                    # re-announce the tool call before it.
+                    last = tool_calls[-1]
+                    if not last.get("_closed"):
+                        last["_closed"] = True
+                        _announce_ready_tool_call(on_tool_call_ready, last)
                 elif event_type == "content_block_start":
                     block = event.get("content_block", {})
                     if block.get("type") == "tool_use":
@@ -1133,13 +1299,18 @@ class _AnthropicBackend:
             print(f"Anthropic stream error: {e}")
             if not content:
                 content = ["(Stream interrupted)"]
-        
+
         result = {
             "role": "assistant",
             "content": "".join(content)
         }
 
         if tool_calls:
+            for call in tool_calls:
+                call.pop("_closed", None)
+                if not call["function"]["arguments"]:
+                    # No input_json_delta arrived: the tool takes no arguments.
+                    call["function"]["arguments"] = "{}"
             result["tool_calls"] = tool_calls
 
         return tag_finish(result, stop_reason)
@@ -1165,7 +1336,9 @@ class ModelClient:
       Google AI Studio (Gemini) — model_name like "gemini:gemini-2.5-flash-lite" (free tier)
       Cloudflare Workers AI — model_name like "cloudflare:@cf/meta/llama-3.1-8b-instruct" (free tier)
       Ollama Cloud          — model_name like "ollama-cloud:gpt-oss:120b-cloud" (hosted, needs OLLAMA_API_KEY)
-      Custom endpoint       — set custom_model_url; routes any model_name there
+      llama.cpp (local)     — model_name like "llamacpp:local" (llama-server, no key by default)
+      Strata (local)        — model_name like "strata:<model-id>" (no key by default)
+      Custom endpoint      — set custom_model_url; routes any model_name there
 
     This client never calls any fixed third-party vendor API outside the
     backends listed above. Custom endpoints (and lmarena2api, which you run
@@ -1188,6 +1361,10 @@ class ModelClient:
       CLOUDFLARE_ACCOUNT_ID — required to build the Cloudflare Workers AI base URL
       CLOUDFLARE_API_TOKEN  — for Cloudflare Workers AI models
       OLLAMA_API_KEY         — for Ollama Cloud models (ollama.com hosted)
+      LLAMACPP_BASE_URL     — llama-server API root (default: http://127.0.0.1:8080/v1)
+      LLAMACPP_API_KEY      — only if llama-server was started with --api-key
+      STRATA_BASE_URL       — Strata API root (default: http://127.0.0.1:8080/v1)
+      STRATA_API_KEY        — only if Strata was started with --api-key
       CUSTOM_MODEL_KEY      — for the custom_model_url backend, if it needs auth
       OLLAMA_BASE_URL       — override Ollama URL (default: http://localhost:11434)
       OLLAMA_TIMEOUT        — override request timeout in seconds (default: 300)
@@ -1286,10 +1463,11 @@ class ModelClient:
         messages: List[Dict[str, Any]],
         tools: List[Dict[str, Any]] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_tool_call_ready: Callable[[Dict[str, Any]], None] | None = None,
     ) -> Dict[str, Any]:
         selected_model = self._route_model(messages)
         backend = self._get_backend(selected_model)
-        response = backend.chat(messages, tools=tools, on_delta=on_delta)
+        response = backend.chat(messages, tools=tools, on_delta=on_delta, on_tool_call_ready=on_tool_call_ready)
         if (
             selected_model != self.model_name
             and isinstance(backend, _OllamaBackend)
@@ -1297,7 +1475,7 @@ class ModelClient:
         ):
             self.last_routed_model = self.model_name
             response = self._get_backend(self.model_name).chat(
-                messages, tools=tools, on_delta=on_delta
+                messages, tools=tools, on_delta=on_delta, on_tool_call_ready=on_tool_call_ready
             )
         return response
 
@@ -1306,6 +1484,7 @@ class ModelClient:
         messages: List[Dict[str, Any]],
         tools: List[Dict[str, Any]] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_tool_call_ready: Callable[[Dict[str, Any]], None] | None = None,
     ) -> Dict[str, Any]:
         """
         routing_mode "relay": for a turn _route_model judges complex, the
@@ -1322,7 +1501,7 @@ class ModelClient:
             # Simple turn (or no reasoning model configured) -> behaves
             # exactly like hybrid mode's non-complex path.
             backend = self._get_backend(selected_model)
-            response = backend.chat(messages, tools=tools, on_delta=on_delta)
+            response = backend.chat(messages, tools=tools, on_delta=on_delta, on_tool_call_ready=on_tool_call_ready)
             if (
                 selected_model != self.model_name
                 and isinstance(backend, _OllamaBackend)
@@ -1330,7 +1509,7 @@ class ModelClient:
             ):
                 self.last_routed_model = self.model_name
                 response = self._get_backend(self.model_name).chat(
-                    messages, tools=tools, on_delta=on_delta
+                    messages, tools=tools, on_delta=on_delta, on_tool_call_ready=on_tool_call_ready
                 )
             return response
 
@@ -1353,7 +1532,7 @@ class ModelClient:
 
         self.last_routed_model = fast_model
         fast_backend = self._get_backend(fast_model)
-        response = fast_backend.chat(augmented, tools=tools, on_delta=on_delta)
+        response = fast_backend.chat(augmented, tools=tools, on_delta=on_delta, on_tool_call_ready=on_tool_call_ready)
         if (
             fast_model != self.model_name
             and isinstance(fast_backend, _OllamaBackend)
@@ -1361,7 +1540,7 @@ class ModelClient:
         ):
             self.last_routed_model = self.model_name
             response = self._get_backend(self.model_name).chat(
-                augmented, tools=tools, on_delta=on_delta
+                augmented, tools=tools, on_delta=on_delta, on_tool_call_ready=on_tool_call_ready
             )
         return response
 
@@ -1411,6 +1590,12 @@ class ModelClient:
         if _is_ollama_cloud_model(selected_model):
             real_name = selected_model.split(":", 1)[1] if ":" in selected_model else selected_model
             return _OllamaCloudBackend(model_name=real_name, timeout=self.timeout)
+        if _is_llamacpp_model(selected_model):
+            real_name = selected_model.split(":", 1)[1] or "local"
+            return _LlamaCppBackend(model_name=real_name, timeout=self.timeout)
+        if _is_strata_model(selected_model):
+            real_name = selected_model.split(":", 1)[1] or "local"
+            return _StrataBackend(model_name=real_name, timeout=self.timeout)
         if _is_anthropic_model(selected_model):
             return _AnthropicBackend(model_name=selected_model, base_url=ANTHROPIC_BASE_URL, timeout=self.timeout)
         return _OllamaBackend(
@@ -1460,11 +1645,12 @@ class ModelClient:
         messages: List[Dict[str, Any]],
         tools: List[Dict[str, Any]] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_tool_call_ready: Callable[[Dict[str, Any]], None] | None = None,
     ) -> Dict[str, Any]:
         """Stream visible text while returning a complete normalized message."""
         if self.routing_mode.strip().lower() == "relay":
-            return self._chat_relay(messages, tools=tools, on_delta=on_delta)
-        return self._chat_routed(messages, tools=tools, on_delta=on_delta)
+            return self._chat_relay(messages, tools=tools, on_delta=on_delta, on_tool_call_ready=on_tool_call_ready)
+        return self._chat_routed(messages, tools=tools, on_delta=on_delta, on_tool_call_ready=on_tool_call_ready)
 
     def list_available_models(self) -> List[str]:
         """List model IDs: local Ollama models + provider models."""
@@ -1476,6 +1662,9 @@ class ModelClient:
                 models.extend(installed)
         except Exception:
             pass
+
+        models.extend(_list_local_server_models(_LlamaCppBackend(model_name="list"), "llamacpp:"))
+        models.extend(_list_local_server_models(_StrataBackend(model_name="list"), "strata:"))
 
         try:
             resp = requests.get("https://api.commandcode.ai/provider/v1/models", timeout=4)
@@ -1623,12 +1812,9 @@ class ModelClient:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": content})
         endpoint = backend._chat_endpoint()
-        headers = {
-            "Authorization": f"Bearer {backend.api_key}",
-            "Content-Type": "application/json",
-        }
-        if not backend.api_key:
+        if backend.requires_api_key and not backend.api_key:
             return f"[Vision error] No API key found for {backend.label}."
+        headers = backend._auth_headers()
         payload = {
             "model": backend.model_name,
             "messages": messages,

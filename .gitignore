@@ -15,6 +15,7 @@ venv/
 .agent_memory.json
 .agent_sessions/
 .agent_repl_history
+.agent_prompt_history
 .uploads/
 *.bak
 

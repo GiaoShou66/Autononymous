@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Optional
 from uuid import uuid4
 import os
+import re
 
 import sys
 import time
@@ -52,6 +53,26 @@ from tools import ProjectTools, ChangeTracker, fetch_url, search_web
 from media import analyze_media, transcribe_audio, analyze_video, encode_image_base64, get_image_info
 from mcp_client import MCPClientManager
 from data_analysis import analyze_dataset
+from config import PERMISSION_MODES
+from settings_panel import (
+    Setting,
+    SettingsPanel,
+    apply_change,
+    find_setting,
+    format_value,
+    parse_value,
+)
+from keybindings import (
+    HAVE_PROMPT_TOOLKIT,
+    PERMISSION_LABELS,
+    SHORTCUTS,
+    ClaudeKeys,
+    EscapeInterrupt,
+    KeyAction,
+    ShortcutHooks,
+    cycle_permission_mode,
+    permission_mode,
+)
 
 
 app = typer.Typer(help="Local AI code helper agent")
@@ -213,90 +234,124 @@ def _split_path_and_prompt(rest: str) -> tuple[str, str]:
     return parts[0], (parts[1] if len(parts) > 1 else "")
 
 
-def _print_help() -> None:
+# (usage, description) for /help. Printed in ascending order, so add new
+# commands anywhere in this list.
+HELP_COMMANDS = [
+    ("/agent <task>", "Delegate a subtask to a fresh subagent"),
+    ("/approve on|off", "Approve each file change before it applies"),
+    ("/audio <path>", "Transcribe and analyze audio (MP3/WAV/FLAC)"),
+    ("/auto-skills on|off", "Enable or disable automatic skill matching"),
+    ("/autocorrect <file>", "Auto-correct code errors"),
+    ("/autonomous <task>", "Full autonomous mode with task decomposition"),
+    ("/best [n=N] <prompt>", "Sample N answers and keep the best (default 3, text only)"),
+    ("/changes [clear]", "Show (or clear) all file changes made this session"),
+    ("/clear", "Reset conversation context (keeps memory/tasks)"),
+    ("/clear-skills", "Clear manually loaded skills"),
+    ("/commit [message]", "Stage all and commit (auto-message if omitted)"),
+    ("/compact", "Compress old turns into persistent memory"),
+    ("/config [key [value]]", "Settings panel; or show / set one setting (saved to config.yaml)"),
+    ("/continuous <task>", "Continuous coding with auto-continuation"),
+    ("/data <path> [chart]", "Profile CSV/TSV/JSON data and optionally chart it"),
+    ("/delete <path>", "Delete a file from the project"),
+    ("/delete-session <id>", "Delete a saved conversation"),
+    ("/diff [file]", "Show git diff for project or file"),
+    ("/doctor", "Check Ollama connectivity and model install"),
+    ("/exit", "Exit the agent"),
+    ("/export [path]", "Export the conversation to a Markdown file"),
+    ("/export-sft [path]", "Export saved sessions as SFT training data (JSONL)"),
+    ("/forget all|<n>", "Clear all memory, or forget lesson number n"),
+    ("/git <command>", "Run git status, commit, log, branch"),
+    ("/go [# or id]", "Pick a session to switch into (saves the current one)"),
+    ("/grep <pattern>", "Search codebase for regex/text with line numbers"),
+    ("/help", "Show this help"),
+    ("/hooks [reload]", "Show lifecycle hooks from .agent/settings.json"),
+    ("/http <url>", "Fetch a URL over HTTP/HTTPS and show the text response"),
+    ("/image(s) <path> [prompt]", "Analyze a picture with the vision model"),
+    ("/init", "Scan project and generate a CLAUDE.md"),
+    ("/iterate <task>", "Iterative generation with self-improvement"),
+    ("/jobs [id | kill id]", "Background commands (Ctrl+B backgrounds a running one)"),
+    ("/keys", "Show Claude Code keyboard shortcuts (or type ?)"),
+    ("/limits", "Show current capacity settings"),
+    ("/lines <file> [s] [e]", "Read specific lines with line numbers"),
+    ("/list [path]", "List files in the project"),
+    ("/loop [cycles=N] [every=S] <goal>", "Run a goal autonomously until done"),
+    ("/mcp", "Show configured MCP servers and discovered tools"),
+    ("/media <path>", "Auto-detect media type and analyze"),
+    ("/memory", "Show persistent memory (lessons + rolling summary)"),
+    ("/mkdir <path>", "Create a directory in the project"),
+    ("/mode <name>", "Switch mode: claude-code, codex, coder, reviewer..."),
+    ("/model [name]", "Show or switch the active model"),
+    ("/models", "List models exposed by the current provider"),
+    ("/modes", "List available agent modes (claude-code, codex, etc.)"),
+    ("/new [title]", "Start a fresh conversation"),
+    ("/outline <file>", "Show classes, functions, and symbols in file"),
+    ("/paste [question]", "Paste clipboard (text, or image/files with Pillow) into the chat"),
+    ("/patch <path>", "Replace a snippet in a file (prompts for old and new text)"),
+    ("/read <path>", "Read a file's contents"),
+    ("/plan on|off", "Plan mode: agent plans, makes no changes"),
+    ("/reasoning on|off", "Toggle native local-model reasoning"),
+    ("/refine [rounds=N] <prompt>", "Answer, then critique and revise (default 1 round)"),
+    ("/reflect", "Extract lessons from this session into memory"),
+    ("/remember <note>", "Save a durable lesson to persistent memory"),
+    ("/rename <title>", "Rename the current conversation"),
+    ("/resume <id>", "Resume a saved session"),
+    ("/review [file]", "Review the current git diff"),
+    ("/routing", "Show fast/reasoning model routing"),
+    ("/save [name]", "Save this conversation as a session"),
+    ("/search <query>", "Search the web using DuckDuckGo"),
+    ("/sessions", "List saved sessions"),
+    ("/skills [query]", "List skills, or search for matching skills"),
+    ("/status", "Show session status dashboard"),
+    ("/stream <task>", "Long-context streaming generation"),
+    ("/syntax <file>", "Validate Python/JSON/YAML syntax"),
+    ("/task add|done|clear", "Manage tasks (/task add <text>, /task done <n>)"),
+    ("/test [command]", "Run test suite (pytest/unittest)"),
+    ("/todo", "Show the agent's task list (also /tasks)"),
+    ("/tokens", "Show estimated token usage this session (also /cost)"),
+    ("/typing on|off [cps]", "Toggle the typewriter animation / set speed"),
+    ("/undo [file]", "Revert last file modification from .bak"),
+    ("/upload <path> [question]", "Upload a file (text/image/audio/video) into the chat"),
+    ("/use <skill>", "Keep a skill loaded for future requests"),
+    ("/video(s) <path> [prompt]", "Analyze video (extract key frames + audio transcript)"),
+    ("/write <path>", "Write content to a file"),
+]
+
+HELP_PREFIXES = [
+    ("!<command>", "Run a shell command directly"),
+    ("#<note>", "Save a note to persistent memory"),
+    ("?", "Show keyboard shortcuts"),
+    ("@path", "Inline a file's contents into your message"),
+]
+
+
+def _help_sort_key(entry: tuple[str, str]) -> str:
+    """Sort by command name only, so "/mode <name>" stays before "/models"."""
+    return entry[0].split(" ", 1)[0].lower()
+
+
+def _help_table(rows) -> Table:
+    # Text cells, not markup strings: placeholders like [s] and [file] would
+    # otherwise be Rich tags ([s] = strikethrough, which used to strike out
+    # the rest of the help). The description column wraps on narrow terminals.
+    table = Table(show_header=False, box=None, padding=(0, 2, 0, 2))
+    table.add_column(style="bold cyan", no_wrap=True)
+    table.add_column()
+    for usage, desc in rows:
+        table.add_row(Text(usage), Text(desc))
+    return table
+
+
+def _print_help(custom_commands: Optional[dict] = None) -> None:
     console.print("[bold]Commands[/bold]")
-    # markup=False so argument placeholders like [name], [file], [s] are shown
-    # literally and not parsed as Rich tags ([s] = strikethrough, which used to
-    # strike through the rest of the help).
+    console.print(_help_table(sorted(HELP_COMMANDS, key=_help_sort_key)))
+    if custom_commands:
+        console.print("\n[bold]Custom commands[/bold] (.commands/)")
+        names = sorted(custom_commands, key=str.lower)
+        console.print(_help_table((f"/{name}", "custom command") for name in names))
+    console.print("\n[bold]Input prefixes[/bold]")
+    console.print(_help_table(sorted(HELP_PREFIXES)))
     console.print(
-        "  /exit                 Exit the agent\n"
-        "  /help                 Show this help\n"
-        "  /http <url>           Fetch a URL over HTTP/HTTPS and show the text response\n"
-        "  /search <query>       Search the web using DuckDuckGo\n"
-        "  /delete <path>        Delete a file from the project\n"
-        "  /mkdir <path>         Create a directory in the project\n"
-        "  /changes              Show all file changes made this session\n"
-        "  /changes clear        Clear the changes log\n"
-        "  /skills [query]       List skills, or search for matching skills\n"
-        "  /use <skill>          Keep a skill loaded for future requests\n"
-        "  /clear-skills         Clear manually loaded skills\n"
-        "  /auto-skills on|off   Enable or disable automatic skill matching\n"
-        "  /image(s) <path> [prompt]  Analyze picture with vision model\n"
-        "  /audio <path>           Transcribe and analyze audio (MP3/WAV/FLAC)\n"
-        "  /data <path> [chart]    Profile CSV/TSV/JSON data and optionally chart it\n"
-        "  /video(s) <path> [prompt]  Analyze video (extract key frames + audio transcript)\n"
-        "  /media <path>           Auto-detect media type and analyze\n"
-        "  /diff [file]          Show git diff for project or file\n"
-        "  /git <command>        Run git status, commit, log, branch\n"
-        "  /undo [file]          Revert last file modification from .bak\n"
-        "  /grep <pattern>       Search codebase for regex/text with line numbers\n"
-        "  /outline <file>       Show classes, functions, and symbols in file\n"
-        "  /lines <file> [s] [e] Read specific lines with line numbers\n"
-        "  /syntax <file>        Validate Python/JSON/YAML syntax\n"
-        "  /test [command]       Run test suite (pytest/unittest)\n"
-        "  /clear                Reset conversation context (keeps memory/tasks)\n"
-        "  /init                 Scan project and generate a CLAUDE.md\n"
-        "  /compact              Compress old turns into persistent memory\n"
-        "  /memory               Show persistent memory (lessons + rolling summary)\n"
-        "  /remember <note>      Save a durable lesson to persistent memory\n"
-        "  /reflect              Extract lessons from this session into memory\n"
-        "  /forget all|<n>       Clear all memory, or forget lesson number n\n"
-        "  /plan on|off          Plan mode: agent plans, makes no changes\n"
-        "  /approve on|off       Approve each file change before it applies\n"
-        "  /hooks [reload]       Show lifecycle hooks from .agent/settings.json\n"
-        "  !<command>            Run a shell command directly\n"
-        "  #<note>               Save a note to persistent memory\n"
-        "  /todo                 Show the agent's task list\n"
-        "  /task add|done|clear  Manage tasks (/task add <text>, /task done <n>)\n"
-        "  /save [name]          Save this conversation as a session\n"
-        "  /go [# or id]         Pick a session to switch into (saves the current one)\n"
-        "  /resume <id>          Resume a saved session\n"
-        "  /sessions             List saved sessions\n"
-        "  /new [title]          Start a fresh conversation\n"
-        "  /rename <title>       Rename the current conversation\n"
-        "  /delete-session <id>  Delete a saved conversation\n"
-        "  /tokens               Show estimated token usage this session\n"
-        "  /model [name]         Show or switch the active model\n"
-        "  /reasoning on|off     Toggle native local-model reasoning\n"
-        "  /routing              Show fast/reasoning model routing\n"
-        "  /status               Show session status dashboard\n"
-        "  /review [file]        Review the current git diff\n"
-        "  /commit [message]     Stage all and commit (auto-message if omitted)\n"
-        "  /typing on|off [cps]  Toggle the typewriter animation / set speed\n"
-        "  /doctor               Check Ollama connectivity and model install\n"
-        "  /export [path]        Export the conversation to a Markdown file\n"
-        "  /export-sft [path]    Export saved sessions as SFT training data (JSONL)\n"
-        "  /agent <task>         Delegate a subtask to a fresh subagent\n"
-        "  /loop [cycles=N] [every=S] <goal>  Run a goal autonomously until done\n"
-        "  /refine [rounds=N] <prompt>  Answer, then critique and revise (default 1 round)\n"
-        "  /best [n=N] <prompt>  Sample N answers and keep the best (default 3, text only)\n"
-        "  @path                Inline a file's contents into your message\n"
-        "  /upload <path> [question]  Upload a file (text/image/audio/video) into the chat\n"
-        "  /paste [question]     Paste clipboard (text, or image/files with Pillow) into the chat\n"
-        "  /modes                List available agent modes (claude-code, codex, etc.)\n"
-        "  /mode <name>          Switch mode: claude-code, codex, coder, reviewer...\n"
-        "  /models               List models exposed by the current provider\n"
-        "  /limits               Show current capacity settings\n"
-        "  /mcp                  Show configured MCP servers and discovered tools\n"
-        "\n"
-        "[bold cyan]Autonomous Features:[/bold cyan]\n"
-        "  /continuous <task>    Continuous coding with auto-continuation\n"
-        "  /iterate <task>       Iterative generation with self-improvement\n"
-        "  /autonomous <task>    Full autonomous mode with task decomposition\n"
-        "  /stream <task>        Long-context streaming generation\n"
-        "  /autocorrect <file>   Auto-correct code errors\n"
-        "\n"
-        "Anything else is sent to the AI assistant, which can automatically\n"
+        "\nAnything else is sent to the AI assistant, which can automatically\n"
         "load relevant skills, read/write/create/delete files, run commands,\n"
         "and debug your code. Use /changes to review what the AI modified.",
         markup=False,
@@ -987,6 +1042,20 @@ def _ask_streaming(
     """
     streamed: list[str] = []
     delay = 1.0 / ui_state["cps"] if (ui_state["typing"] and ui_state["cps"] > 0) else 0.0
+    # Claude Code: Esc interrupts the running turn; keys typed meanwhile are
+    # kept and pre-filled into the next prompt.
+    jobs = getattr(getattr(agent, "tools", None), "jobs", None)
+
+    def ctrl_b() -> None:
+        # Claude Code: Ctrl+B sends the running shell command to the background.
+        if jobs is not None and jobs.request_background():
+            thinking.stop()
+            sys.stdout.write("\n[moved to background - /jobs to check]\n")
+            sys.stdout.flush()
+
+    esc = EscapeInterrupt(enabled=ui_state.get("esc_interrupt", False), on_ctrl_b=ctrl_b)
+    if esc.enabled:
+        thinking_label = f"{thinking_label} (esc to interrupt)"
     thinking = Spinner(thinking_label).start()
 
     def show_token(token: str) -> None:
@@ -1011,24 +1080,39 @@ def _ask_streaming(
     def wrapped_ask_question(questions: list) -> str:
         thinking.stop()
         if on_ask_question:
-            return on_ask_question(questions)
+            # Interactive pickers read stdin themselves; stop listening for Esc.
+            with esc.paused():
+                return on_ask_question(questions)
         return "ask_user_question is unavailable here."
 
+    wrapped_approval = None
+    if on_approval is not None:
+        def wrapped_approval(action: str, detail: str) -> bool:
+            thinking.stop()
+            with esc.paused():
+                return on_approval(action, detail)
+
     try:
-        reply = agent.ask(
-            prompt,
-            on_tool_call=wrapped_tool_call,
-            on_approval=on_approval,
-            on_token=show_token,
-            on_ask_question=wrapped_ask_question,
-        )
+        with esc:
+            reply = agent.ask(
+                prompt,
+                on_tool_call=wrapped_tool_call,
+                on_approval=wrapped_approval,
+                on_token=show_token,
+                on_ask_question=wrapped_ask_question,
+            )
     except KeyboardInterrupt:
+        # A command may still be waited on by a tool worker thread the
+        # interrupt never reached; stop it (background jobs keep running).
+        if jobs is not None:
+            jobs.kill_foreground()
         partial = "".join(streamed)
         agent.recover_from_interruption(partial)
         console.print("\n[yellow]Interrupted.[/yellow]")
         return partial or "(interrupted)"
     finally:
         thinking.stop()
+        ui_state["typeahead"] = ui_state.get("typeahead", "") + esc.typeahead()
 
     if streamed:
         console.print()
@@ -1135,10 +1219,10 @@ def _save_history(history_file: Path) -> None:
 
 SLASH_COMMANDS = [
     "/agent", "/approve", "/attach", "/audio", "/auto-skills", "/autocorrect", "/autonomous",
-    "/best", "/changes", "/clear", "/clear-skills", "/commit", "/compact", "/continuous", "/cost",
+    "/best", "/changes", "/clear", "/clear-skills", "/commit", "/compact", "/config", "/continuous", "/cost",
     "/data", "/delete", "/delete-session", "/diff", "/doctor", "/exit", "/export", "/export-sft", "/forget",
     "/git", "/go", "/grep", "/help", "/hooks", "/http", "/image", "/images", "/init",
-    "/iterate", "/limits", "/lines", "/list", "/loop", "/mcp", "/media", "/memory", "/mkdir",
+    "/iterate", "/jobs", "/keys", "/limits", "/lines", "/list", "/loop", "/mcp", "/media", "/memory", "/mkdir",
     "/mode", "/model", "/models", "/modes", "/new", "/outline", "/paste", "/patch", "/plan",
     "/read", "/reasoning", "/refine", "/reflect", "/remember", "/rename", "/resume", "/review",
     "/routing", "/save", "/search", "/sessions", "/skills", "/status", "/stream", "/syntax",
@@ -1162,6 +1246,7 @@ SLASH_COMMAND_HELP = {
     "/clear-skills": "Clear manually loaded skills",
     "/commit": "Stage all and commit",
     "/compact": "Compress old turns into persistent memory",
+    "/config": "Open the settings panel, or /config <key> <value>",
     "/continuous": "Continuous coding with auto-continuation",
     "/cost": "Show estimated token usage this session",
     "/data": "Profile CSV/TSV/JSON data and optionally chart it",
@@ -1183,6 +1268,8 @@ SLASH_COMMAND_HELP = {
     "/images": "Analyze a picture with the vision model",
     "/init": "Scan project and generate a CLAUDE.md",
     "/iterate": "Iterative generation with self-improvement",
+    "/jobs": "List background commands; /jobs <id> output, /jobs kill <id>",
+    "/keys": "Show keyboard shortcuts (or type ?)",
     "/limits": "Show current capacity settings",
     "/lines": "Read specific lines with line numbers",
     "/list": "List files in the project",
@@ -1236,10 +1323,10 @@ def _print_command_palette(custom_commands: dict) -> None:
     table = Table(title="Commands (type to filter, e.g. /sess)")
     table.add_column("Command", style="bold cyan", no_wrap=True)
     table.add_column("Description")
-    for cmd in SLASH_COMMANDS:
-        table.add_row(cmd, SLASH_COMMAND_HELP.get(cmd, ""))
-    for name in sorted(custom_commands):
-        table.add_row(f"/{name}", "[dim]custom command[/dim]")
+    rows = {cmd: SLASH_COMMAND_HELP.get(cmd, "") for cmd in SLASH_COMMANDS}
+    rows.update({f"/{name}": "[dim]custom command[/dim]" for name in custom_commands})
+    for cmd in sorted(rows, key=str.lower):
+        table.add_row(cmd, rows[cmd])
     console.print(table)
     console.print("[dim]Press Tab after / to autocomplete, or just keep typing.[/dim]")
 
@@ -1248,6 +1335,63 @@ def _suggest_commands(cmd_name: str, custom_commands: dict, limit: int = 3) -> l
     """Fuzzy-match an unrecognized /command against known commands for a 'did you mean' hint."""
     candidates = [c[1:] for c in SLASH_COMMANDS] + list(custom_commands)
     return [f"/{c}" for c in difflib.get_close_matches(cmd_name, candidates, n=limit, cutoff=0.5)]
+
+
+def _print_shortcuts() -> None:
+    """Claude Code's keyboard shortcuts as wired up in keybindings.py ('?')."""
+    table = Table(title="Keyboard shortcuts", title_justify="left")
+    table.add_column("Keys", style="bold cyan", no_wrap=True)
+    table.add_column("Action")
+    for keys, desc in SHORTCUTS:
+        table.add_row(escape(keys), desc)
+    console.print(table)
+    if not HAVE_PROMPT_TOOLKIT:
+        console.print("[yellow]Install prompt_toolkit to enable them: pip install prompt_toolkit[/yellow]")
+
+
+_FILE_MENTION_BLOCK = re.compile(r"\n\n--- (\S+) ---\n.*?\n--- end \1 ---\n", re.S)
+
+
+def _strip_file_mentions(text: str) -> str:
+    """Undo _expand_file_mentions so a rewound prompt shows what was typed."""
+    return _FILE_MENTION_BLOCK.sub("", text)
+
+
+def _message_text(message: dict) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):  # multimodal parts
+        return "\n".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+    return "" if content is None else str(content)
+
+
+def _print_transcript(agent: Agent) -> None:
+    """Ctrl+O: the whole conversation, tool calls and results included."""
+    messages = agent.history[1:]
+    if not messages:
+        console.print("[dim]Transcript is empty.[/dim]")
+        return
+    console.rule("Transcript (Ctrl+O)")
+    for message in messages:
+        role = message.get("role", "?")
+        if role == "user":
+            console.print("[bold cyan]● You[/bold cyan]")
+        elif role == "assistant":
+            console.print("[bold magenta]● Agent[/bold magenta]")
+        elif role == "tool":
+            console.print(f"[bold green]● Tool result[/bold green] [dim]{escape(str(message.get('name', '')))}[/dim]")
+        else:
+            console.print(f"[bold]● {escape(role)}[/bold]")
+        text = _message_text(message)
+        if text:
+            console.print(text, markup=False, highlight=False)
+        for call in message.get("tool_calls") or []:
+            fn = call.get("function", call)
+            console.print(
+                f"  [dim]⎿ {escape(str(fn.get('name', '')))}({escape(str(fn.get('arguments', '')))})[/dim]"
+            )
+    console.rule()
 
 
 def _print_skills(registry: SkillRegistry, query: str | None = None) -> None:
@@ -1380,7 +1524,8 @@ def main(
         "claude-3-5-sonnet-20241022, lmarena:claude-3-5-sonnet-20241022, "
         "groq:llama-3.3-70b-versatile, cerebras:llama3.1-8b, mistral:mistral-small-latest, "
         "cohere:command-r-plus-08-2024, pollinations:openai, gemini:gemini-2.5-flash-lite, "
-        "cloudflare:@cf/meta/llama-3.1-8b-instruct, ollama-cloud:gpt-oss:120b-cloud; "
+        "cloudflare:@cf/meta/llama-3.1-8b-instruct, ollama-cloud:gpt-oss:120b-cloud, "
+        "llamacpp:local, strata:<model-id>; "
         "or any name if custom_model_url is set).",
     ),
     max_turns: Optional[int] = typer.Option(
@@ -1517,12 +1662,22 @@ def main(
     def reload_hooks() -> None:
         """Re-read .agent/settings.json into the live agent."""
         fresh = load_settings(cfg.project_root)
+        old_session = agent.hooks.session_id if agent.hooks else ""
         agent.hooks = HookManager(fresh["hooks"], cfg.project_root)
+        if old_session:
+            # Same session, new config: keep the id stable for hook scripts.
+            agent.hooks.session_id = old_session
+        agent._fire_hook("ConfigChange", {"source": str(settings_path(cfg.project_root))})
 
     session_store = SessionStore(cfg.project_root / ".agent_sessions")
     custom_commands = _load_custom_commands(cfg.project_root)
     # Typewriter animation settings for the agent's output.
-    ui_state = {"typing": True, "cps": 120}
+    ui_state = {"typing": cfg.typing_animation, "cps": cfg.typing_cps}
+    # Startup defaults a /config change persists (a resumed session's own
+    # flags still win, as they do in Claude Code).
+    agent.plan_mode = cfg.permission_mode == "plan"
+    agent.require_approval = cfg.permission_mode == "default"
+    agent.auto_use_skills = cfg.auto_use_skills
 
     if not cfg.project_root.exists():
         console.print(
@@ -1603,11 +1758,263 @@ def main(
         save_active_session()
 
     _print_banner(cfg, agent, skill_registry, agent_memory, custom_commands)
-    _setup_readline(
-        cfg.project_root / ".agent_repl_history",
-        SLASH_COMMANDS + [f"/{n}" for n in custom_commands],
-    )
-    _print_help()
+    # ---- Claude Code keyboard shortcuts (keybindings.py) ----------------
+    fast_toggle: dict = {"previous": None}
+
+    def _cycle_mode() -> str:
+        mode = cycle_permission_mode(agent)
+        save_active_session()
+        return mode
+
+    def _toggle_thinking() -> str:
+        cfg.reasoning_enabled = not bool(model_client.reasoning)
+        model_client.reasoning = cfg.reasoning_enabled
+        return f"Thinking {'on' if cfg.reasoning_enabled else 'off'}"
+
+    def _toggle_fast() -> str:
+        previous = fast_toggle["previous"]
+        if previous is not None:
+            fast_toggle["previous"] = None
+            prev_model, prev_routing = previous
+            set_active_model(prev_model)
+            model_client.routing_mode = cfg.routing_mode = prev_routing
+            save_active_session()
+            return f"Fast mode off · {prev_model}"
+        fast = (getattr(model_client, "fast_model", "") or "").strip()
+        if not fast or fast == model_client.model_name:
+            return "Fast mode: set fast_model in config.yaml first"
+        fast_toggle["previous"] = (model_client.model_name, model_client.routing_mode)
+        set_active_model(fast)
+        save_active_session()
+        return f"Fast mode on · {fast}"
+
+    def _background_status() -> str:
+        running = agent.tools.jobs.running(background_only=True)
+        if not running:
+            return ""
+        return f"{len(running)} background job{'s' if len(running) > 1 else ''} (/jobs)"
+
+    def _command_menu() -> dict[str, str]:
+        menu = {cmd: SLASH_COMMAND_HELP.get(cmd, "") for cmd in SLASH_COMMANDS}
+        menu.update({f"/{name}": "custom command" for name in custom_commands})
+        return menu
+
+    keys: Optional[ClaudeKeys] = None
+    if HAVE_PROMPT_TOOLKIT and sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            keys = ClaudeKeys(
+                hooks=ShortcutHooks(
+                    mode_label=lambda: PERMISSION_LABELS[permission_mode(agent)],
+                    cycle_mode=_cycle_mode,
+                    toggle_thinking=_toggle_thinking,
+                    toggle_fast=_toggle_fast,
+                    todos=lambda: agent.render_tasks(),
+                    background_status=_background_status,
+                    show_shortcuts=_print_shortcuts,
+                ),
+                commands=_command_menu,
+                project_root=cfg.project_root,
+                history_file=cfg.project_root / ".agent_prompt_history",
+            )
+            ui_state["esc_interrupt"] = True
+        except Exception as exc:  # odd terminals: fall back to plain input
+            console.print(f"[yellow]Keyboard shortcuts disabled:[/yellow] {exc}")
+            keys = None
+    if keys is None:
+        _setup_readline(
+            cfg.project_root / ".agent_repl_history",
+            SLASH_COMMANDS + [f"/{n}" for n in custom_commands],
+        )
+
+    def _pick_from(title: str, labels: list[str]) -> Optional[int]:
+        """Numbered picker used by Alt+P and Esc Esc. Returns an index or None."""
+        if not labels:
+            return None
+        console.rule(title)
+        for i, label in enumerate(labels, 1):
+            console.print(f"  [bold cyan]{i:>2}[/bold cyan]  {escape(label)}")
+        choice = Prompt.ask("Number (Enter to cancel)", default="").strip()
+        if not choice.isdigit() or not 1 <= int(choice) <= len(labels):
+            return None
+        return int(choice) - 1
+
+    def _live(key: str, also=None):
+        """Apply a setting to cfg (read live by /loop, /list, ...) and, optionally, elsewhere."""
+
+        def apply(value) -> None:
+            if also is not None:
+                also(value)
+            if hasattr(cfg, key):
+                setattr(cfg, key, value)
+
+        return apply
+
+    def _set_permission(mode: str) -> None:
+        agent.plan_mode = mode == "plan"
+        agent.require_approval = mode == "default"
+        save_active_session()
+
+    def _set_model(name: str) -> None:
+        set_active_model(name)
+        save_active_session()
+
+    def _set_reasoning(on: bool) -> None:
+        model_client.reasoning = on
+
+    def _set_memory_limit(n: int) -> None:
+        if agent.memory is not None:
+            agent.memory.max_lessons = n
+
+    def _settings() -> list[Setting]:
+        """Everything /config can change, Claude Code settings-panel style."""
+        S = Setting
+        return [
+            S("model_name", "Model", "text",
+              "Model that answers: an Ollama name or provider:model. Alt+P picks from a list.",
+              get=lambda: model_client.model_name, apply=_live("model_name", _set_model),
+              env="AI_AGENT_MODEL"),
+            S("permission_mode", "Permission mode", "choice",
+              "default = ask before edits, accept-edits, plan = no changes. Shift+Tab cycles it.",
+              get=lambda: permission_mode(agent), apply=_live("permission_mode", _set_permission),
+              choices=lambda: PERMISSION_MODES, env="AI_AGENT_PERMISSION_MODE"),
+            S("mode", "Agent mode", "choice", "Role prompt the agent works under (see /modes).",
+              get=lambda: agent.mode, apply=_live("mode", lambda v: agent.set_mode(v)),
+              choices=lambda: agent.available_modes(), env="AI_AGENT_MODE"),
+            S("reasoning_enabled", "Thinking", "bool",
+              "Native reasoning for local models that support it. Alt+T toggles it.",
+              get=lambda: bool(model_client.reasoning),
+              apply=_live("reasoning_enabled", _set_reasoning), env="AI_AGENT_REASONING"),
+            S("routing_mode", "Model routing", "choice",
+              "single = one model; hybrid/relay = fast_model for easy turns, reasoning_model for hard ones.",
+              get=lambda: model_client.routing_mode,
+              apply=_live("routing_mode", lambda v: setattr(model_client, "routing_mode", v)),
+              choices=lambda: ("single", "hybrid", "relay"), env="AI_AGENT_ROUTING_MODE"),
+            S("fast_model", "Fast model", "text", "Model for quick turns (routing) and Alt+O fast mode.",
+              get=lambda: model_client.fast_model,
+              apply=_live("fast_model", lambda v: setattr(model_client, "fast_model", v)),
+              env="AI_AGENT_FAST_MODEL"),
+            S("reasoning_model", "Reasoning model", "text", "Model for hard turns under hybrid/relay routing.",
+              get=lambda: model_client.reasoning_model,
+              apply=_live("reasoning_model", lambda v: setattr(model_client, "reasoning_model", v)),
+              env="AI_AGENT_REASONING_MODEL"),
+            S("auto_use_skills", "Auto skills", "bool", "Load matching skills automatically for each request.",
+              get=lambda: agent.auto_use_skills,
+              apply=_live("auto_use_skills", lambda v: setattr(agent, "auto_use_skills", v)),
+              env="AI_AGENT_AUTO_SKILLS"),
+            S("max_auto_skills", "Max auto skills", "int", "How many skills may load automatically per request.",
+              get=lambda: agent.max_auto_skills, minimum=0,
+              apply=_live("max_auto_skills", lambda v: setattr(agent, "max_auto_skills", v)),
+              env="AI_AGENT_MAX_AUTO_SKILLS"),
+            S("skill_prompt_chars", "Skill prompt size", "int", "Characters of each skill put in the prompt.",
+              get=lambda: agent.skill_prompt_chars, minimum=0,
+              apply=_live("skill_prompt_chars", lambda v: setattr(agent, "skill_prompt_chars", v)),
+              env="AI_AGENT_SKILL_PROMPT_CHARS"),
+            S("max_context_turns", "Context turns", "int", "Exchanges kept in context (0 = no limit).",
+              get=lambda: agent.max_context_turns, minimum=0,
+              apply=_live("max_context_turns", lambda v: setattr(agent, "max_context_turns", v)),
+              env="AI_AGENT_MAX_TURNS"),
+            S("max_iterations", "Max tool iterations", "int", "Tool-call rounds allowed in one turn.",
+              get=lambda: agent.max_iterations, minimum=1,
+              apply=_live("max_iterations", lambda v: setattr(agent, "max_iterations", v)),
+              env="AI_AGENT_MAX_ITERATIONS"),
+            S("compact_threshold", "Auto-compact at", "int",
+              "Messages in history before old turns are compacted into memory (0 = off).",
+              get=lambda: agent.compact_threshold, minimum=0,
+              apply=_live("compact_threshold", lambda v: setattr(agent, "compact_threshold", v)),
+              env="AI_AGENT_COMPACT_THRESHOLD"),
+            S("memory_max_lessons", "Memory lessons", "int", "Lessons kept in persistent memory.",
+              get=lambda: agent.memory.max_lessons if agent.memory else cfg.memory_max_lessons, minimum=1,
+              apply=_live("memory_max_lessons", _set_memory_limit), env="AI_AGENT_MEMORY_MAX_LESSONS"),
+            S("command_timeout", "Command timeout", "int", "Seconds a foreground shell command may run.",
+              get=lambda: agent.tools.command_timeout, minimum=1,
+              apply=_live("command_timeout", lambda v: setattr(agent.tools, "command_timeout", v)),
+              env="AI_AGENT_COMMAND_TIMEOUT"),
+            S("request_timeout", "Request timeout", "int", "Seconds to wait for a model response.",
+              get=lambda: cfg.request_timeout, minimum=1, env="AI_AGENT_REQUEST_TIMEOUT"),
+            S("list_output_limit", "List output limit", "int", "Max entries /list and list_files show (0 = all).",
+              get=lambda: cfg.list_output_limit, minimum=0, apply=_live("list_output_limit"),
+              env="AI_AGENT_LIST_OUTPUT_LIMIT"),
+            S("include_ignored_files", "Include ignored files", "bool",
+              "Show .gitignore'd files in listings and searches.",
+              get=lambda: agent.tools.include_ignored_files,
+              apply=_live("include_ignored_files", lambda v: setattr(agent.tools, "include_ignored_files", v)),
+              env="AI_AGENT_INCLUDE_IGNORED_FILES"),
+            S("restrict_to_project", "Restrict to project", "bool",
+              "Keep file tools inside the project folder. Takes effect on restart.",
+              get=lambda: cfg.restrict_to_project, env="AI_AGENT_RESTRICT_TO_PROJECT"),
+            S("loop_max_cycles", "Loop max cycles", "int", "Default cycle cap for /loop.",
+              get=lambda: cfg.loop_max_cycles, minimum=1, apply=_live("loop_max_cycles"),
+              env="AI_AGENT_LOOP_MAX_CYCLES"),
+            S("loop_interval_seconds", "Loop interval", "float", "Default seconds between /loop cycles.",
+              get=lambda: cfg.loop_interval_seconds, minimum=0, apply=_live("loop_interval_seconds"),
+              env="AI_AGENT_LOOP_INTERVAL"),
+            S("typing_animation", "Typing animation", "bool", "Typewriter effect for replies that do not stream.",
+              get=lambda: ui_state["typing"],
+              apply=_live("typing_animation", lambda v: ui_state.__setitem__("typing", v)),
+              env="AI_AGENT_TYPING"),
+            S("typing_cps", "Typing speed", "int", "Characters per second for the typing animation.",
+              get=lambda: ui_state["cps"], minimum=1,
+              apply=_live("typing_cps", lambda v: ui_state.__setitem__("cps", v)),
+              env="AI_AGENT_TYPING_CPS"),
+        ]
+
+    def _print_settings(settings: list[Setting]) -> None:
+        table = Table(title=f"Settings ({cfg.config_path.name if cfg.config_path else 'not saved'})")
+        table.add_column("Key", style="bold cyan", no_wrap=True)
+        table.add_column("Value", style="green")
+        table.add_column("About", style="dim")
+        for setting in settings:
+            note = "" if setting.apply else " [restart]"
+            table.add_row(setting.key, escape(format_value(setting, setting.current())),
+                          escape(setting.description + note))
+        console.print(table)
+        console.print("[dim]/config <key> <value> to change one. /config alone opens the panel.[/dim]")
+
+    def handle_key_action(action: KeyAction) -> Optional[str]:
+        """Run a prompt-ending shortcut. Returns a line to dispatch, or None."""
+        if action.name == "exit":
+            return "/exit"
+        if action.name == "paste":
+            return f"/paste {action.text}".rstrip()
+        if action.name == "transcript":
+            _print_transcript(agent)
+            keys.queue_default(action.text)
+            return None
+        if action.name == "model_picker":
+            keys.queue_default(action.text)
+            try:
+                names = model_client.list_available_models()
+            except Exception as exc:
+                console.print(f"[yellow]Could not list provider models:[/yellow] {exc}")
+                return None
+            labels = [f"{n}  (current)" if n == model_client.model_name else n for n in names]
+            index = _pick_from("Select model (Alt+P)", labels)
+            return f"/model {names[index]}" if index is not None else None
+        if action.name == "rewind":
+            turns = [
+                (i, _message_text(m))
+                for i, m in enumerate(agent.history)
+                if i > 0
+                and m.get("role") == "user"
+                and not _message_text(m).startswith("[SessionStart hook context]")
+            ][-15:]
+            if not turns:
+                console.print("[dim]Nothing to rewind to yet.[/dim]")
+                return None
+            labels = [" ".join(_strip_file_mentions(text).split())[:90] for _, text in turns]
+            index = _pick_from("Rewind: restore the conversation to before…", labels)
+            if index is None:
+                return None
+            cut, text = turns[index]
+            dropped = len(agent.history) - cut
+            agent.history = agent.history[:cut]
+            save_active_session()
+            console.print(f"[green]Rewound[/green] {dropped} message(s). Edit and resend the prompt below.")
+            keys.queue_default(_strip_file_mentions(text))
+            return None
+        return None
+
+    _print_help(custom_commands)
 
     for name, status in agent.mcp.status().items():
         if status.get("connected"):
@@ -1618,16 +2025,76 @@ def main(
         else:
             console.print(f"[yellow]MCP connection issue:[/yellow] {name}: {status.get('error')}")
 
+    started = agent._fire_hook("SessionStart", {"source": "startup"})
+    if started is not None and started.context:
+        # A SessionStart hook's stdout is extra context for the model.
+        agent.history.append(
+            {"role": "user", "content": f"[SessionStart hook context]\n{started.context}"}
+        )
+
     while True:
         try:
             _print_status_line(agent, cfg)
-            user_input = Prompt.ask("[bold cyan]You[/bold cyan]")
+            if keys is not None:
+                keys.queue_default(ui_state.pop("typeahead", ""))
+                user_input = keys.prompt()
+            else:
+                user_input = Prompt.ask("[bold cyan]You[/bold cyan]")
         except (KeyboardInterrupt, EOFError):
             console.print("\nExiting.")
             break
 
+        if isinstance(user_input, KeyAction):
+            user_input = handle_key_action(user_input)
+            if user_input is None:
+                continue
+
         stripped = user_input.strip().lstrip("\ufeff")
         if not stripped:
+            continue
+
+        if stripped == "/config" or stripped.startswith("/config "):
+            rest = stripped[len("/config"):].strip()
+            settings = _settings()
+            if not rest and keys is not None:
+                try:
+                    changes = SettingsPanel(settings, cfg.config_path).run()
+                except Exception as exc:
+                    console.print(f"[yellow]Settings panel unavailable:[/yellow] {escape(str(exc))}")
+                    _print_settings(settings)
+                    continue
+                for line in changes:
+                    console.print(f"[green]✓[/green] {escape(line)}")
+                if not changes:
+                    console.print("[dim]No settings changed.[/dim]")
+                continue
+            if not rest or rest in {"list", "ls"}:
+                _print_settings(settings)
+                continue
+            name, _, raw = rest.partition(" ")
+            setting = find_setting(settings, name)
+            if setting is None:
+                close = difflib.get_close_matches(name, [s.key for s in settings], n=3, cutoff=0.5)
+                hint = f" Did you mean {', '.join(close)}?" if close else " Try /config list."
+                console.print(f"[yellow]Unknown setting: {escape(name)}.{hint}[/yellow]")
+                continue
+            if not raw.strip():
+                console.print(
+                    f"[bold cyan]{setting.key}[/bold cyan] = "
+                    f"[green]{escape(format_value(setting, setting.current()))}[/green]\n"
+                    f"[dim]{escape(setting.description)}[/dim]"
+                )
+                continue
+            try:
+                line = apply_change(setting, parse_value(setting, raw), cfg.config_path)
+            except (ValueError, OSError) as exc:
+                console.print(f"[red]{escape(str(exc))}[/red]")
+                continue
+            console.print(f"[green]✓[/green] {escape(line)}")
+            continue
+
+        if stripped in {"?", "/keys", "/shortcuts"}:
+            _print_shortcuts()
             continue
 
         if stripped == "/":
@@ -1640,7 +2107,7 @@ def main(
             break
 
         if stripped in {"/help", ":h"}:
-            _print_help()
+            _print_help(custom_commands)
             continue
 
         if stripped == "/hooks" or stripped == "/hooks reload":
@@ -1667,7 +2134,29 @@ def main(
         if stripped.startswith("!") and len(stripped) > 1:
             shell_cmd = stripped[1:].strip()
             console.print(f"$ {shell_cmd}", markup=False, highlight=False, style="dim")
-            console.print(tools.run_command(shell_cmd), markup=False, highlight=False)
+            bang_jobs = agent.tools.jobs
+            with EscapeInterrupt(
+                enabled=ui_state.get("esc_interrupt", False),
+                on_ctrl_b=bang_jobs.request_background,
+            ) as listener:
+                try:
+                    out = agent.tools.run_command(shell_cmd)
+                except KeyboardInterrupt:
+                    bang_jobs.kill_foreground()
+                    out = "Interrupted."
+            ui_state["typeahead"] = ui_state.get("typeahead", "") + listener.typeahead()
+            console.print(out, markup=False, highlight=False)
+            continue
+
+        if stripped == "/jobs" or stripped.startswith("/jobs "):
+            parts = stripped.split()
+            job_tools = agent.tools
+            if len(parts) == 1:
+                console.print(job_tools.command_output(None), markup=False, highlight=False)
+            elif parts[1] == "kill" and len(parts) > 2:
+                console.print(job_tools.kill_command(parts[2]), markup=False, highlight=False)
+            else:
+                console.print(job_tools.command_output(parts[1]), markup=False, highlight=False)
             continue
 
         # "#note" saves a lesson to persistent memory.
@@ -2243,7 +2732,8 @@ def main(
             current_session_title = stripped.partition(" ")[2].strip() or "New chat"
             agent.history = agent.history[:1]
             agent.tasks = []
-            agent.plan_mode = False
+            agent.plan_mode = cfg.permission_mode == "plan"
+            agent.require_approval = cfg.permission_mode == "default"
             save_active_session()
             console.print(
                 f"[green]Started conversation[/green] {current_session_title} "
@@ -2789,6 +3279,7 @@ def main(
                     )
                 console.print("[dim]Use /changes to see the full log.[/dim]")
 
+    agent._fire_hook("SessionEnd", {"reason": "exit"})
     if agent.mcp:
         agent.mcp.close()
 

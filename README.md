@@ -7,7 +7,7 @@ browser-based web panel — backed by your choice of model (local Ollama,
 Anthropic Claude, DeepSeek, OpenRouter, a self-hosted lmarena2api instance, or
 the multi-provider CommandCode AI gateway). Beyond plain chat it does
 compiler-checked writes, draft/critique/
-revise reflection, best-of-N sampling, and whole-repo hierarchical retrieval —
+revise reflection, best-of-N sampling, and grep-based codebase search —
 see [Code-quality & reasoning features](#code-quality--reasoning-features).
 
 ## Quick Start
@@ -21,10 +21,17 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 
 # 3. Run it
+start_cli.bat          # terminal agent (Claude Code style CLI)
 start_web_panel.bat    # browser web panel (http://localhost:5000)
 ```
 
-On macOS/Linux, use `start_web_panel.sh` (`chmod +x` them first).
+On macOS/Linux, use `start_cli.sh` / `start_web_panel.sh` (`chmod +x` them first).
+
+`start_cli` does steps 1–2 for you on first run (creates `.venv`, installs
+`requirements.txt`, and reinstalls when a dependency is missing). Run it from
+any folder and the agent works on that folder; double-click it, or pass your
+own options, and it behaves like `cli.py` (`start_cli.bat -p C:\my\project`,
+`./start_cli.sh --model qwen3:8b`).
 
 **Don't double-click `cli.py` or `web\server.py` directly** — without a venv
 active they'll run under whatever Python is system-associated with `.py`
@@ -125,6 +132,8 @@ Set `model_name` in `config.yaml`:
 | Google AI Studio / Gemini (free tier) | `gemini:gemini-2.5-flash-lite` | `GEMINI_API_KEY` |
 | Cloudflare Workers AI (free tier) | `cloudflare:@cf/meta/llama-3.1-8b-instruct` | `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN` |
 | [Ollama Cloud](https://docs.ollama.com/cloud) (hosted) | `ollama-cloud:gpt-oss:120b-cloud` | `OLLAMA_API_KEY` |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` (local) | `llamacpp:local` | none (`LLAMACPP_API_KEY` if started with `--api-key`) |
+| Strata (local) | `strata:<model-id>` | none (`STRATA_API_KEY` if started with `--api-key`) |
 | Custom OpenAI-compatible endpoint | any name, with `custom_model_url` set | `CUSTOM_MODEL_KEY` |
 
 > `claude-*` model ids routed through **CommandCode** only work via its
@@ -139,6 +148,15 @@ Set `model_name` in `config.yaml`:
 > environment variable (or `.env.local`) if you run it on a different
 > host/port, and use whichever model id its README currently lists as
 > supported.
+
+> **llama.cpp / Strata** are local OpenAI-compatible servers you start
+> yourself; both default to `http://127.0.0.1:8080/v1`. Override with
+> `LLAMACPP_BASE_URL` / `STRATA_BASE_URL` (and run one on another port if
+> you use both at once). Start `llama-server` with `--jinja`, or it ignores
+> tool definitions and the agent can chat but not act:
+> `llama-server -m model.gguf --jinja --port 8080`. llama-server answers
+> with whatever model it loaded, so any id after `llamacpp:` works. Running
+> servers' models show up in the model list automatically.
 
 **Hybrid routing**: set `routing_mode: hybrid` plus `fast_model` and
 `reasoning_model` in `config.yaml` to automatically route short/simple
@@ -202,21 +220,48 @@ separate setup:
 - **Best-of-N** (`reasoning.py`, `/best` in the CLI) — sample several
   independent answers and have the model pick the strongest; text-only, no
   tool calls during sampling.
-- **Hierarchical retrieval** (`retrieval.py`, the agent's own
-  `search_codebase` tool) — directories are ranked first by the vocabulary
-  of the files they contain, then only files inside the best directories are
-  ranked individually, each hit with a real one-line summary (docstring,
-  headings, or top-level symbols with line numbers). No embeddings, rebuilds
-  itself only when files actually change.
-- **Context alignment** (`Agent.context_alignment`, default `True`) — before
-  each model call, the files most relevant to your latest message (via the
-  same index) are appended as grounding context, so long tool-calling turns
-  stay anchored to what the code actually does.
+- **Grep search** (`tools.grep_search`, the agent's `grep_search` tool and
+  CLI `/grep`) — text/regex search across the project with file paths, line
+  numbers, and snippets. Prefer concrete tokens (symbol names, error text)
+  over vague natural-language queries.
 - **SFT export** (`sft_export.py`, `/export-sft [path]`) — turns saved
   sessions into a standard chat-SFT JSONL file (`{"messages": [...]}` per
   line) for an actual external fine-tuning pipeline. Tool-call turns and
   placeholder/error replies are filtered out; this project doesn't train
   models itself.
+
+## Keyboard shortcuts (CLI)
+
+The terminal REPL carries Claude Code's default keybindings (`keybindings.py`, needs `prompt_toolkit`). Type `?` on an empty prompt, or `/keys`, to list them.
+
+| Keys | Action |
+|------|--------|
+| Enter | Submit |
+| `\` Enter · Ctrl+J · Alt+Enter | Newline |
+| Esc | Interrupt the agent while it works (keys typed meanwhile are kept) |
+| Ctrl+B | Move the running shell command (agent tool call or `!cmd`) to the background |
+| Esc Esc | Clear input; on empty input, rewind to an earlier message |
+| Ctrl+C / Ctrl+D | Clear input; press twice on empty input to exit |
+| Ctrl+L | Redraw screen |
+| Ctrl+R | Reverse-search history |
+| Shift+Tab · Alt+M | Cycle permission mode: ask before edits → accept edits → plan |
+| Alt+P / Alt+T / Alt+O | Model picker / thinking toggle / fast model toggle |
+| Ctrl+T / Ctrl+O | Task list / full transcript |
+| Ctrl+G · Ctrl+X Ctrl+E | Edit prompt in `$VISUAL` / `$EDITOR` (notepad on Windows) |
+| Ctrl+S | Stash prompt (restored after the next submit) |
+| Ctrl+_ | Undo |
+| Alt+V (Windows) · Ctrl+V | Paste clipboard image/files/text |
+| Tab | Complete `/commands` and `@files` |
+
+**Background commands.** Like Claude Code's Bash tool, `run_command` takes `run_in_background`: the agent decides per command — dev servers, watchers and long builds go to the background and return a job id at once; anything whose result it needs now runs in the foreground. It reads a job's new output with `command_output` and stops it with `kill_command`; when a background job finishes, the agent is told on its next turn. You can push a running foreground command to the background yourself with Ctrl+B, and manage jobs with `/jobs`, `/jobs <id>` (new output) and `/jobs kill <id>`. Esc/Ctrl+C stop foreground commands only; background jobs are stopped when the CLI exits.
+
+Not ported: Ctrl+X Ctrl+K (kill background agents) — subagents here run in the foreground. Without `prompt_toolkit` or a real terminal, the CLI falls back to plain readline input.
+
+## Settings panel (`/config`)
+
+Like Claude Code's `/config`: type `/config` to open a settings panel. Up/Down (or `j`/`k`, Ctrl+P/N) moves, Space toggles a switch, cycles a choice or opens an editor for a number/text, `/` searches, Enter or Esc closes. Each change applies to the running session at once and is written to `config.yaml` — only that line changes, so comments stay. Settings marked `(restart)` (e.g. `restrict_to_project`, `request_timeout`) are saved but take effect next start. If an `AI_AGENT_*` environment variable sets the same key, it still wins at startup and the panel says so.
+
+Without the panel: `/config list` shows everything, `/config <key>` shows one setting, `/config <key> <value>` sets it, e.g. `/config permission_mode plan` or `/config typing_cps 300`. New keys it can save: `permission_mode` (default / accept-edits / plan for new chats), `auto_use_skills`, `typing_animation`, `typing_cps`.
 
 ## Configuration
 
@@ -247,7 +292,6 @@ Autononymous/
 ├── models.py              # Ollama / Anthropic / DeepSeek / OpenRouter / CommandCode / lmarena2api / custom backends, hybrid routing
 ├── verify.py               # Compiler-in-the-loop syntax checks
 ├── reasoning.py             # Reflection loop + best-of-N
-├── retrieval.py              # Hierarchical codebase search + map-reduce summarization
 ├── sft_export.py              # Saved sessions -> chat-SFT JSONL
 ├── config.py / config.yaml / .env.local   # Configuration + secrets
 ├── tools.py                # File, git, shell, grep/outline tools

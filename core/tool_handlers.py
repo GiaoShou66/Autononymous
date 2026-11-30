@@ -125,7 +125,27 @@ def http_request_tool(agent: Any, arguments: Dict[str, Any]) -> str:
 
 
 def run_command(agent: Any, arguments: Dict[str, Any]) -> str:
-    return agent.tools.run_command(arguments["command"])
+    timeout = arguments.get("timeout")
+    return agent.tools.run_command(
+        arguments["command"],
+        timeout=int(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else None,
+        run_in_background=_truthy(arguments.get("run_in_background")),
+    )
+
+
+def _truthy(value: Any) -> bool:
+    # Local models sometimes send booleans as strings.
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes"}
+    return bool(value)
+
+
+def command_output(agent: Any, arguments: Dict[str, Any]) -> str:
+    return agent.tools.command_output(arguments.get("job_id"))
+
+
+def kill_command(agent: Any, arguments: Dict[str, Any]) -> str:
+    return agent.tools.kill_command(arguments["job_id"])
 
 
 def analyze_media_tool(agent: Any, arguments: Dict[str, Any]) -> str:
@@ -314,6 +334,8 @@ HANDLERS = {
     "validate_syntax": validate_syntax,
     # -- exec ----------------------------------------------------------
     "run_command": run_command,
+    "command_output": command_output,
+    "kill_command": kill_command,
     # -- media / data --------------------------------------------------
     "analyze_media": analyze_media_tool,
     "describe_image": describe_image,

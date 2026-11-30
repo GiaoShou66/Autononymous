@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -11,7 +12,23 @@ from typing import Any, Dict, List, Optional
 
 SETTINGS_DIR = ".agent"
 SETTINGS_FILE = "settings.json"
-HOOK_EVENTS = ("PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop")
+HOOK_EVENTS = (
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "UserPromptSubmit",
+    "Stop",
+    "SessionStart",
+    "SessionEnd",
+    "PreCompact",
+    "PostCompact",
+    "SubagentStart",
+    "SubagentStop",
+    "PermissionDenied",
+    "ConfigChange",
+)
+#: Values a hook may return as ``permissionDecision``.
+PERMISSION_DECISIONS = ("allow", "deny", "ask")
 
 
 def settings_path(project_root: Path | str) -> Path:
@@ -51,6 +68,17 @@ class HookOutcome:
     # stdout of hooks that exited 0; used as extra context for UserPromptSubmit.
     context: str = ""
     warnings: List[str] = field(default_factory=list)
+    # JSON output mode (exit 0 with a JSON object on stdout):
+    # ``permissionDecision`` from hookSpecificOutput, one of PERMISSION_DECISIONS.
+    permission_decision: str = ""
+    permission_reason: str = ""
+    # ``updatedInput``: replacement tool arguments for PreToolUse.
+    updated_input: Optional[Dict[str, Any]] = None
+    # ``systemMessage``: a notice for the user, not the model.
+    system_message: str = ""
+    # ``continue: false``: stop the whole turn; ``stopReason`` says why.
+    stop: bool = False
+    stop_reason: str = ""
 
 
 class HookManager:
@@ -75,6 +103,9 @@ class HookManager:
     ) -> None:
         self.cwd = Path(cwd)
         self.timeout = timeout
+        # Sent to every hook so a script can tell sessions apart.
+        self.session_id = uuid.uuid4().hex
+        self.transcript_path = ""
         self.hooks: Dict[str, List[Dict[str, str]]] = {}
         for event, entries in (hooks or {}).items():
             if event in HOOK_EVENTS and isinstance(entries, list):
@@ -119,7 +150,10 @@ class HookManager:
         body = dict(payload)
         body["hook_event_name"] = event
         body["cwd"] = str(self.cwd)
-        stdin_text = json.dumps(body, ensure_ascii=False)
+        body["session_id"] = self.session_id
+        if self.transcript_path:
+            body["transcript_path"] = self.transcript_path
+        stdin_text = json.dumps(body, ensure_ascii=False, default=str)
         env = {**os.environ, "AGENT_PROJECT_DIR": str(self.cwd)}
 
         for hook in self.hooks.get(event, []):
@@ -148,8 +182,12 @@ class HookManager:
             stdout = (proc.stdout or "").strip()
             stderr = (proc.stderr or "").strip()
             if proc.returncode == 0:
-                if stdout:
-                    outcome.context = (outcome.context + "\n" + stdout).strip()
+                parsed = self._parse_json_output(stdout)
+                if parsed is None:
+                    if stdout:
+                        outcome.context = (outcome.context + "\n" + stdout).strip()
+                elif self._apply_json(outcome, parsed, hook["command"]):
+                    return outcome
             elif proc.returncode == 2:
                 outcome.blocked = True
                 outcome.message = stderr or stdout or f"Blocked by hook: {hook['command']}"
@@ -160,3 +198,67 @@ class HookManager:
                     + (f" ({stderr})" if stderr else "")
                 )
         return outcome
+
+    @staticmethod
+    def _parse_json_output(stdout: str) -> Optional[Dict[str, Any]]:
+        """Return the JSON object a hook printed, or None for plain-text output.
+
+        Only a whole-stdout JSON object counts. Anything else (plain text, a
+        JSON list, text with a JSON fragment inside) stays ordinary context,
+        so existing hooks that just ``echo`` keep working unchanged.
+        """
+        if not stdout.startswith("{"):
+            return None
+        try:
+            value = json.loads(stdout)
+        except json.JSONDecodeError:
+            return None
+        return value if isinstance(value, dict) else None
+
+    @staticmethod
+    def _apply_json(outcome: HookOutcome, data: Dict[str, Any], command: str) -> bool:
+        """Fold one hook's JSON output into ``outcome``.
+
+        Returns True when the hook ended the chain (a block or ``continue:
+        false``), so the caller stops running later hooks for this event.
+        """
+        if isinstance(data.get("systemMessage"), str) and data["systemMessage"]:
+            outcome.system_message = data["systemMessage"]
+
+        specific = data.get("hookSpecificOutput")
+        if isinstance(specific, dict):
+            decision = str(specific.get("permissionDecision") or "").lower()
+            if decision in PERMISSION_DECISIONS:
+                outcome.permission_decision = decision
+                outcome.permission_reason = str(specific.get("permissionDecisionReason") or "")
+            elif decision:
+                outcome.warnings.append(
+                    f"hook returned unknown permissionDecision {decision!r}: {command}"
+                )
+            if isinstance(specific.get("updatedInput"), dict):
+                outcome.updated_input = specific["updatedInput"]
+            extra = specific.get("additionalContext")
+            if isinstance(extra, str) and extra.strip():
+                outcome.context = (outcome.context + "\n" + extra.strip()).strip()
+
+        # Top-level decision: "block" is the same as exit code 2; "approve" is
+        # the older spelling of permissionDecision allow.
+        top = str(data.get("decision") or "").lower()
+        reason = str(data.get("reason") or "")
+        if top == "block":
+            outcome.blocked = True
+            outcome.message = reason or f"Blocked by hook: {command}"
+            return True
+        if top == "approve" and not outcome.permission_decision:
+            outcome.permission_decision = "allow"
+            outcome.permission_reason = reason
+        if outcome.permission_decision == "deny":
+            outcome.blocked = True
+            outcome.message = outcome.permission_reason or f"Denied by hook: {command}"
+            return True
+
+        if data.get("continue") is False:
+            outcome.stop = True
+            outcome.stop_reason = str(data.get("stopReason") or "Stopped by hook.")
+            return True
+        return False
