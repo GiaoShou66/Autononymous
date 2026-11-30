@@ -263,6 +263,29 @@ Like Claude Code's `/config`: type `/config` to open a settings panel. Up/Down (
 
 Without the panel: `/config list` shows everything, `/config <key>` shows one setting, `/config <key> <value>` sets it, e.g. `/config permission_mode plan` or `/config typing_cps 300`. New keys it can save: `permission_mode` (default / accept-edits / plan for new chats), `auto_use_skills`, `typing_animation`, `typing_cps`.
 
+## Editor integration (ACP)
+
+`acp_server.py` lets editors that speak the [Agent Client Protocol](https://agentclientprotocol.com) (v1) run this agent in their own chat panel: Zed, JetBrains IDEs, Neovim (CodeCompanion, avante.nvim), Emacs (agent-shell). Cursor and Antigravity do not host third-party ACP agents; run `start_cli` in their terminal instead.
+
+What the editor gets: streamed replies, each tool call with an icon, file location and a diff for edits, Allow / Always allow / Reject prompts (no "always" for irreversible actions such as deleting files), the task list as a plan, a mode picker (Ask / Accept edits / Plan, the same modes as Shift+Tab), Stop (cancels the turn and the running command), saved conversations you can reopen (`.agent_sessions/`), MCP servers configured in the editor, and the slash commands `/clear`, `/compact`, `/model`, `/tasks` plus your `.commands/*.md`.
+
+Run `start_cli` once first so `.venv` exists, then point the editor at the venv's Python and `acp_server.py` (absolute paths). Zed, in `settings.json`:
+
+```json
+{
+  "agent_servers": {
+    "AI Agent": {
+      "command": "C:/path/to/Autononymous/.venv/Scripts/python.exe",
+      "args": ["C:/path/to/Autononymous/acp_server.py"]
+    }
+  }
+}
+```
+
+On Linux/macOS the Python is `.venv/bin/python`. The project the editor has open is the agent's project; `config.yaml` (model, keys, MCP servers) is read as usual. To debug, add `"--log", "C:/path/to/acp.log"` to `args`: it records every JSON-RPC message (prompts and file contents included, so delete it afterwards). stdout carries only protocol messages; everything else goes to stderr, which editors show in their agent log.
+
+Not supported yet: image and audio prompts, `ask_user_question` (the agent asks in its reply instead), and editing through the editor's unsaved buffers (files are written to disk and the editor reloads them).
+
 ## Configuration
 
 Everything lives in `config.yaml`. Key sections:
@@ -284,6 +307,7 @@ Everything lives in `config.yaml`. Key sections:
 Autononymous/
 ├── agent.py              # Core agent loop, tool dispatch, hooks/memory wiring
 ├── cli.py                # Terminal REPL
+├── acp_server.py         # Agent Client Protocol server for editors (Zed, JetBrains, ...)
 ├── webui.py               # Starlette web backend — currently broken, see above
 ├── web/
 │   ├── server.py          # Flask web backend (start_web_panel.bat/.sh) — the working one

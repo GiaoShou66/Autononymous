@@ -111,7 +111,8 @@ TOOL_META: Dict[str, Dict[str, Any]] = {
     # -- agentic techniques ---------------------------------------------
     # `think` is not read-only: react can dispatch any tool, including writers.
     "think": dict(WRITE, search_hint="explicit reasoning or search strategy"),
-    "run_python": dict(WRITE, search_hint="execute Python in a persistent REPL"),
+    # Arbitrary code, like run_command: asks every time, in every mode.
+    "run_python": dict(DESTRUCTIVE, search_hint="execute Python in a persistent REPL"),
     "web_research": dict(READ_STATEFUL, search_hint="search then extract ranked passages"),
     "recall": dict(READ, search_hint="search long-term memory by relevance"),
     "run_sop": dict(WRITE, search_hint="run an ordered procedure with validation"),
