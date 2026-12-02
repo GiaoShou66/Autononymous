@@ -114,6 +114,17 @@ compact_threshold: 40
 # seconds to sleep between cycles (0 = run back-to-back).
 loop_max_cycles: 10
 loop_interval_seconds: 0
+# Tool discovery. With more than tool_discovery_threshold tools (built-in plus
+# MCP) only the core tools are sent; the model finds the rest with search_tools
+# and loads them with load_tools. "off" always sends everything, "on" always
+# hides the non-core tools.
+tool_discovery: auto
+tool_discovery_threshold: 12
+# Skills are listed by name and description; selected skills' instructions are
+# inlined too, sharing min(skill_budget_tokens, skill_budget_percent x context
+# window) tokens. The largest is demoted to name-only (read_skill) when over.
+skill_budget_tokens: 20000
+skill_budget_percent: 0.15
 # Subagents. spawn_agent runs in the background by default and can use its own
 # git worktree (isolation: worktree) whose diff is merged back with apply_agent.
 subagents:

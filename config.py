@@ -74,6 +74,12 @@ class Config:
     env_passthrough: list[str] = field(default_factory=list)
     #: Web panel bind address. Loopback by default; 0.0.0.0 exposes the panel.
     web_host: str = "127.0.0.1"
+    #: Tool discovery: auto | on | off (core/tool_search.py).
+    tool_discovery: str = "auto"
+    tool_discovery_threshold: int = 12
+    #: Skill bodies share min(skill_budget_tokens, skill_budget_percent * window) tokens.
+    skill_budget_tokens: int = 20000
+    skill_budget_percent: float = 0.15
     #: Subagent caps (config.yaml `subagents:` section).
     subagent_max_concurrent: int = 4
     subagent_max_depth: int = 2
@@ -409,6 +415,17 @@ def load_config(
         or "127.0.0.1"
     )
 
+    tool_discovery = str(
+        os.environ.get("AI_AGENT_TOOL_DISCOVERY") or yaml_cfg.get("tool_discovery") or "auto"
+    ).strip().lower()
+    if tool_discovery not in ("auto", "on", "off"):
+        tool_discovery = "auto"
+    tool_discovery_threshold = max(1, _get_int(yaml_cfg, "tool_discovery_threshold", "AI_AGENT_TOOL_DISCOVERY_THRESHOLD", 12))
+    skill_budget_tokens = max(0, _get_int(yaml_cfg, "skill_budget_tokens", "AI_AGENT_SKILL_BUDGET_TOKENS", 20000))
+    try:
+        skill_budget_percent = float(yaml_cfg.get("skill_budget_percent", 0.15))
+    except (TypeError, ValueError):
+        skill_budget_percent = 0.15
     sub_cfg = yaml_cfg.get("subagents") if isinstance(yaml_cfg.get("subagents"), dict) else {}
     subagent_max_concurrent = max(1, _get_int(sub_cfg, "max_concurrent", "AI_AGENT_SUBAGENTS_MAX_CONCURRENT", 4))
     subagent_max_depth = max(1, _get_int(sub_cfg, "max_depth", "AI_AGENT_SUBAGENTS_MAX_DEPTH", 2))
@@ -438,6 +455,10 @@ def load_config(
     set_require_read_before_edit(require_read_before_edit)
 
     return Config(
+        tool_discovery=tool_discovery,
+        tool_discovery_threshold=tool_discovery_threshold,
+        skill_budget_tokens=skill_budget_tokens,
+        skill_budget_percent=skill_budget_percent,
         subagent_max_concurrent=subagent_max_concurrent,
         subagent_max_depth=subagent_max_depth,
         checkpoints=checkpoints,

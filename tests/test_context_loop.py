@@ -327,6 +327,7 @@ def test_system_prompt_keeps_stable_text_before_changing_text(agent):
 
 
 def test_tool_schemas_are_sorted_and_builtins_come_first(agent):
+    agent.tool_discovery = "off"  # the full set; discovery has its own ordering tests
     agent.mcp = type("M", (), {"tool_schemas": [
         {"type": "function", "function": {"name": "aaa_remote"}},
         {"type": "function", "function": {"name": "zzz_remote"}},

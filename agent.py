@@ -28,6 +28,7 @@ from core import context as ctx
 from core.tokens import estimate_tokens
 from core.turn import BadToolArguments
 from core.subagents import SubagentManager
+from core import tool_search
 from core.loop_detection import LoopDetector, LoopSignal, StreamLoopDetected, make_llm_check
 
 
@@ -959,6 +960,58 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "search_tools",
+            "description": (
+                "Search the tools that are not loaded yet by what they do (e.g. 'fetch a "
+                "web page', 'git diff', 'describe an image'). Returns names and short "
+                "descriptions; call load_tools to make the ones you need available."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "What you want to do."},
+                    "limit": {"type": "integer", "description": "Max results (default 8)."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "load_tools",
+            "description": "Make tools found with search_tools callable from your next step on.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Exact tool names to load.",
+                    },
+                },
+                "required": ["names"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_skill",
+            "description": (
+                "Read the full instructions of a skill listed under 'Available skills' "
+                "when its description matches what you are doing."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"name": {"type": "string", "description": "The skill name."}},
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "agent_result",
             "description": "Get the answer of a background subagent, optionally waiting for it.",
             "parameters": {
@@ -1413,6 +1466,14 @@ class Agent:
     subagent_max_concurrent: int = 4
     subagent_max_depth: int = 2
     _subagents: Optional[Any] = field(default=None, repr=False)
+    # Tool discovery (core/tool_search.py): "auto" turns on above
+    # tool_discovery_threshold tools in total; "on"/"off" force it.
+    tool_discovery: str = "auto"
+    tool_discovery_threshold: int = 12
+    loaded_tools: List[str] = field(default_factory=list, repr=False)
+    # Skill bodies share this many tokens: min(skill_budget_tokens, 15% of the window).
+    skill_budget_tokens: int = 20000
+    skill_budget_percent: float = 0.15
     _loop_detector: Optional[Any] = field(default=None, repr=False)
     # Most nudges one turn will send before giving up on a loop.
     max_loop_nudges: int = 3
@@ -2382,17 +2443,68 @@ class Agent:
         routing_context = getattr(self.model, "routing_context", None)
         if callable(routing_context):
             dynamic.append("## Active model routing\n" + routing_context())
-        if selected_skills:
-            skill_blocks = "\n\n".join(
-                skill.format_for_prompt(max_chars=self.skill_prompt_chars)
-                for skill in selected_skills
-            )
-            dynamic.append(
-                "Loaded skills for this request. Follow these instructions when "
-                "they are relevant, and use read_skill_file for bundled references.\n\n"
-                f"{skill_blocks}"
-            )
+        skills_block = self._skills_block(selected_skills)
+        if skills_block:
+            dynamic.append(skills_block)
         return "\n\n".join(section for section in static + dynamic if section)
+
+    def skill_budget(self) -> int:
+        """Tokens that all inlined skill bodies share: min(cap, percent of the window)."""
+        window = self._context_window_tokens()
+        if window <= 0:
+            return self.skill_budget_tokens
+        return max(0, min(self.skill_budget_tokens, int(self.skill_budget_percent * window)))
+
+    #: Skills listed by name and description before the list is cut.
+    MAX_SKILL_INDEX = 80
+
+    def _skills_block(self, selected_skills: List[Skill]) -> str:
+        """Skills for the prompt: an index of all, bodies of the selected within a budget.
+
+        Every skill appears as ``name: description``; its full instructions are
+        one ``read_skill`` call away. The skills selected for this request
+        (named by the user or matched automatically) are inlined too, but all
+        bodies share ``skill_budget()`` tokens: while they are over it, the
+        largest is demoted to name-only.
+        """
+        if not self.skills:
+            return ""
+        every = list(self.skills.all()) if hasattr(self.skills, "all") else list(selected_skills)
+        parts: List[str] = []
+        if every:
+            lines = [
+                f"- {skill.name}: {tool_search.first_sentence(skill.description, 160)}"
+                for skill in every[: self.MAX_SKILL_INDEX]
+            ]
+            if len(every) > self.MAX_SKILL_INDEX:
+                lines.append(f"- ...and {len(every) - self.MAX_SKILL_INDEX} more (read_skill by name)")
+            parts.append(
+                "## Available skills\nCall read_skill with the name when one fits the task.\n"
+                + "\n".join(lines)
+            )
+        bodies = [
+            (skill, skill.format_for_prompt(max_chars=self.skill_prompt_chars))
+            for skill in selected_skills
+        ]
+        budget = self.skill_budget()
+        sizes = {skill.name: estimate_tokens(text) for skill, text in bodies}
+        demoted: List[str] = []
+        while bodies and sum(sizes[s.name] for s, _ in bodies) > budget:
+            largest = max(bodies, key=lambda item: sizes[item[0].name])
+            bodies.remove(largest)
+            demoted.append(largest[0].name)
+        if bodies:
+            parts.append(
+                "Loaded skills for this request. Follow these instructions when they "
+                "are relevant, and use read_skill_file for bundled references.\n\n"
+                + "\n\n".join(text for _, text in bodies)
+            )
+        if demoted:
+            parts.append(
+                "Selected but not inlined (over the skill budget); use read_skill: "
+                + ", ".join(demoted)
+            )
+        return "\n\n".join(parts)
 
     def _render_working_memory(self) -> str:
         """Short-term scratchpad, rendered fresh into each system prompt.
@@ -2709,13 +2821,8 @@ class Agent:
                 return True
         return False
 
-    def _tool_schemas(self) -> List[Dict[str, Any]]:
-        """Tool schemas in a stable order: built-ins by name, then MCP by name.
-
-        The tool list is part of the prompt prefix. An order that shifts
-        between requests, or an MCP tool that lands between two built-ins,
-        changes the prefix and defeats any provider-side prefix cache.
-        """
+    def _all_tool_schemas(self) -> List[Dict[str, Any]]:
+        """Built-in schemas by name, then MCP by name (the full set)."""
 
         def name_of(schema: Dict[str, Any]) -> str:
             return str((schema.get("function") or {}).get("name") or "")
@@ -2723,6 +2830,80 @@ class Agent:
         builtin = sorted(TOOL_SCHEMAS, key=name_of)
         external = sorted(self.mcp.tool_schemas if self.mcp else [], key=name_of)
         return builtin + external
+
+    def discovery_active(self) -> bool:
+        mode = (self.tool_discovery or "auto").strip().lower()
+        if mode in ("on", "true", "yes"):
+            return True
+        if mode in ("off", "false", "no"):
+            return False
+        return len(self._all_tool_schemas()) > self.tool_discovery_threshold
+
+    def _tool_schemas(self) -> List[Dict[str, Any]]:
+        """Tool schemas in a stable order.
+
+        The tool list is part of the prompt prefix. An order that shifts
+        between requests, or an MCP tool that lands between two built-ins,
+        changes the prefix and defeats any provider-side prefix cache. With
+        tool discovery on, only the core tools are sent and loaded ones are
+        appended in load order, so a load never reorders what came before.
+        """
+        everything = self._all_tool_schemas()
+        if not self.discovery_active():
+            return everything
+        return tool_search.select_schemas(everything, self.loaded_tools)
+
+    def _tool_index(self) -> "tool_search.ToolIndex":
+        docs = {}
+        for schema in self._all_tool_schemas():
+            name = tool_search.schema_name(schema)
+            tool = self.tool_registry.get(name) if self.tool_registry else None
+            hint = getattr(tool, "search_hint", "") or ""
+            docs[name] = (hint, tool_search.schema_description(schema))
+        return tool_search.ToolIndex(docs)
+
+    def search_tools(self, query: str, limit: int = 8) -> str:
+        sent = {tool_search.schema_name(s) for s in self._tool_schemas()}
+        index = self._tool_index()
+        hits = [(n, sc) for n, sc in index.search(query, limit + len(sent)) if n not in sent][:limit]
+        if not hits:
+            return f"No unloaded tool matches {query!r}. Try different words."
+        descriptions = {
+            tool_search.schema_name(s): tool_search.schema_description(s)
+            for s in self._all_tool_schemas()
+        }
+        lines = [f"- {n}: {tool_search.first_sentence(descriptions.get(n, ''))}" for n, _ in hits]
+        return (
+            "Matching tools (not loaded):\n" + "\n".join(lines)
+            + "\nCall load_tools with the names you need."
+        )
+
+    def load_tools(self, names: List[str]) -> str:
+        known = {tool_search.schema_name(s) for s in self._all_tool_schemas()}
+        added, already, unknown = [], [], []
+        sent = {tool_search.schema_name(s) for s in self._tool_schemas()}
+        for raw in names or []:
+            name = str(raw).strip()
+            if name not in known:
+                unknown.append(name)
+            elif name in sent or name in self.loaded_tools:
+                already.append(name)
+            else:
+                self.loaded_tools.append(name)
+                added.append(name)
+        parts = []
+        if added:
+            parts.append("Loaded: " + ", ".join(added) + ". Call them from your next step.")
+        if already:
+            parts.append("Already available: " + ", ".join(already) + ".")
+        if unknown:
+            guesses = []
+            index = self._tool_index()
+            for name in unknown:
+                near = [n for n, _ in index.search(name, 2)]
+                guesses.append(f"{name} (did you mean {', '.join(near)}?)" if near else name)
+            parts.append("Unknown: " + "; ".join(guesses) + ".")
+        return " ".join(parts) or "No tool names given."
 
     def _spill_large_result(self, name: str, result: str) -> str:
         """Replace an oversized tool result with a preview and a file path.

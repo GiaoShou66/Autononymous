@@ -327,6 +327,34 @@ def spawn_agent(agent: Any, arguments: Dict[str, Any]) -> str:
     )
 
 
+def search_tools(agent: Any, arguments: Dict[str, Any]) -> str:
+    query = str(arguments.get("query") or "").strip()
+    if not query:
+        return "search_tools needs a query."
+    try:
+        limit = int(arguments.get("limit") or 8)
+    except (TypeError, ValueError):
+        limit = 8
+    return agent.search_tools(query, limit=max(1, min(limit, 25)))
+
+
+def load_tools(agent: Any, arguments: Dict[str, Any]) -> str:
+    names = arguments.get("names")
+    if isinstance(names, str):
+        names = [names]
+    return agent.load_tools(list(names or []))
+
+
+def read_skill(agent: Any, arguments: Dict[str, Any]) -> str:
+    if not agent.skills:
+        return "No skill registry is configured."
+    name = str(arguments.get("name") or "").strip()
+    skill = agent.skills.get(name)
+    if skill is None:
+        return f"No skill named {name!r}. Available: {', '.join(agent.skills.names()) or 'none'}."
+    return skill.format_for_prompt(max_chars=agent.skill_prompt_chars)
+
+
 def agent_result(agent: Any, arguments: Dict[str, Any]) -> str:
     run_id = str(arguments.get("id") or "").strip()
     if not run_id:
@@ -404,6 +432,9 @@ HANDLERS = {
     "list_tasks": list_tasks,
     # -- agents --------------------------------------------------------
     "spawn_agent": spawn_agent,
+    "search_tools": search_tools,
+    "load_tools": load_tools,
+    "read_skill": read_skill,
     "agent_result": agent_result,
     "apply_agent": apply_agent,
     "ask_user_question": ask_user_question,
