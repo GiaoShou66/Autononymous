@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from core.edit_engine import EditRefused
 from data_analysis import analyze_dataset
 from media import analyze_media, analyze_video, encode_image_base64
 from tools import fetch_url, http_request, search_web
@@ -61,17 +62,40 @@ def read_skill_file(agent: Any, arguments: Dict[str, Any]) -> str:
 
 
 def write_file(agent: Any, arguments: Dict[str, Any]) -> str:
-    agent.tools.write_file(arguments["path"], arguments["content"])
+    tools = agent.tools
+    try:
+        tools.write_file(
+            arguments["path"], arguments["content"],
+            enforce_read=getattr(tools, "read_guard", False),
+        )
+    except EditRefused as refusal:
+        return str(refusal)
     return f"Successfully wrote file: {arguments['path']}"
 
 
+_TIER_NOTES = {
+    "normalized": " (matched after treating curly quotes, dashes and special spaces as plain ASCII)",
+    "lines": " (matched line by line, ignoring trailing whitespace)",
+}
+
+
 def apply_patch(agent: Any, arguments: Dict[str, Any]) -> str:
-    changed = agent.tools.apply_patch(
-        arguments["path"], arguments["old_snippet"], arguments["new_snippet"]
-    )
-    if changed:
-        return f"Successfully patched file: {arguments['path']}"
-    return f"Old snippet not found in {arguments['path']}. No changes made."
+    tools = agent.tools
+    try:
+        result = tools.edit_file(
+            arguments["path"],
+            arguments["old_snippet"],
+            arguments["new_snippet"],
+            replace_all=bool(arguments.get("replace_all")),
+            enforce_read=getattr(tools, "read_guard", False),
+        )
+    except EditRefused as refusal:
+        return str(refusal)
+    if not result.ok:
+        return result.message
+    note = _TIER_NOTES.get(result.tier, "")
+    count = f" ({result.count} replacements)" if result.count > 1 else ""
+    return f"Successfully patched file: {arguments['path']}{count}{note}"
 
 
 def delete_file(agent: Any, arguments: Dict[str, Any]) -> str:

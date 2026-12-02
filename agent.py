@@ -373,7 +373,11 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "apply_patch",
-            "description": "Replace a specific snippet of code in a file with new content.",
+            "description": (
+                "Replace a specific snippet of code in a file with new content. The "
+                "snippet must match exactly once (add surrounding lines if it does "
+                "not), unless replace_all is true. The file must have been read first."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -388,6 +392,10 @@ TOOL_SCHEMAS = [
                     "new_snippet": {
                         "type": "string",
                         "description": "The new code to replace it with.",
+                    },
+                    "replace_all": {
+                        "type": "boolean",
+                        "description": "Replace every occurrence instead of requiring exactly one.",
                     },
                 },
                 "required": ["path", "old_snippet", "new_snippet"],

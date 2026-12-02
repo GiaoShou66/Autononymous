@@ -10,7 +10,9 @@ from urllib.parse import urlparse
 import shutil
 import requests
 
+from core import edit_engine
 from core.background import BackgroundJobs
+from core.edit_engine import EditRefused, EditResult, ReadTracker
 
 
 DEFAULT_IGNORED_DIRS = {
@@ -120,6 +122,18 @@ class ProjectTools:
     changes: ChangeTracker = field(default_factory=ChangeTracker)
     #: Shell jobs: foreground waits, background (run_in_background / Ctrl+B).
     jobs: BackgroundJobs = field(default_factory=BackgroundJobs, repr=False)
+    #: Files read this session, so edits can be refused when the model never
+    #: looked at the file or it changed since.
+    reads: ReadTracker = field(default_factory=ReadTracker, repr=False)
+    #: None follows config.yaml `require_read_before_edit` (default on).
+    require_read_before_edit: Optional[bool] = None
+
+    @property
+    def read_guard(self) -> bool:
+        """Whether the model-facing write tools demand a prior read."""
+        if self.require_read_before_edit is not None:
+            return self.require_read_before_edit
+        return edit_engine.require_read_before_edit()
 
     def __post_init__(self) -> None:
         if isinstance(self.project_root, str):
@@ -164,21 +178,38 @@ class ProjectTools:
         target = self._resolve_path(path)
         if not target.exists():
             raise FileNotFoundError(f"File not found: {target}")
-        return target.read_text(encoding="utf-8")
+        raw = target.read_bytes()
+        self.reads.record(target, raw)
+        # The model sees "\n" whatever the file uses; write paths restore it.
+        return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
 
-    def write_file(self, path: str, content: str, backup: bool = True) -> None:
+    def write_file(
+        self, path: str, content: str, backup: bool = True, *, enforce_read: bool = False
+    ) -> None:
+        """Write ``content`` to ``path``, keeping an existing file's line endings and BOM.
+
+        ``enforce_read`` (set by the model-facing tool) refuses to overwrite an
+        existing file that was not read, or changed, since.
+        """
         target = self._resolve_path(path)
         is_new = not target.exists()
+        if enforce_read and not is_new:
+            refusal = self.reads.check(target)
+            if refusal:
+                raise EditRefused(refusal)
         old_text = ""
+        out = content
         target.parent.mkdir(parents=True, exist_ok=True)
-        if backup and target.exists():
-            backup_path = target.with_suffix(target.suffix + ".bak")
-            shutil.copy2(target, backup_path)
-            try:
-                old_text = backup_path.read_text(encoding="utf-8", errors="replace")
-            except Exception:
-                old_text = ""
-        target.write_text(content, encoding="utf-8")
+        if not is_new:
+            previous = target.read_bytes().decode("utf-8", errors="replace")
+            out = edit_engine.adapt_eol(content, edit_engine.detect_eol(previous))
+            if previous.startswith("﻿") and not out.startswith("﻿"):
+                out = "﻿" + out
+            old_text = previous.replace("\r\n", "\n")
+            if backup:
+                shutil.copy2(target, target.with_suffix(target.suffix + ".bak"))
+        edit_engine.atomic_write_bytes(target, out.encode("utf-8"))
+        self.reads.record(target)
         action = "create" if is_new else "write"
         line_count = len(content.splitlines())
         self.changes.record(
@@ -189,37 +220,74 @@ class ProjectTools:
             post_text=content,
         )
 
-    def apply_patch(self, path: str, old_snippet: str, new_snippet: str, backup: bool = True) -> bool:
-        """
-        Replace the first occurrence of old_snippet with new_snippet in the file.
-        Returns True if a replacement was made, False otherwise.
+    def edit_file(
+        self,
+        path: str,
+        old_snippet: str,
+        new_snippet: str,
+        replace_all: bool = False,
+        backup: bool = True,
+        *,
+        enforce_read: bool = False,
+    ) -> EditResult:
+        """Replace ``old_snippet`` with ``new_snippet`` and say exactly what happened.
+
+        The snippet must match exactly once unless ``replace_all`` (see
+        ``core.edit_engine``). A miss or ambiguity returns a result with
+        ``ok=False`` and a message for the model; the file is left untouched.
         """
         target = self._resolve_path(path)
         if not target.exists():
             raise FileNotFoundError(f"File not found: {target}")
-        text = target.read_text(encoding="utf-8")
-        if old_snippet not in text:
-            return False
+        if enforce_read:
+            refusal = self.reads.check(target)
+            if refusal:
+                raise EditRefused(refusal)
+        text = target.read_bytes().decode("utf-8")
+        result = edit_engine.apply_edit(
+            text, old_snippet, new_snippet, label=path, replace_all=replace_all
+        )
+        if not result.ok:
+            return result
         if backup:
-            backup_path = target.with_suffix(target.suffix + ".bak")
-            shutil.copy2(target, backup_path)
-        start_char = text.find(old_snippet)
-        old_start_line = text[:start_char].count('\n') + 1 if start_char != -1 else 1
-        updated = text.replace(old_snippet, new_snippet, 1)
-        target.write_text(updated, encoding="utf-8")
+            shutil.copy2(target, target.with_suffix(target.suffix + ".bak"))
+        edit_engine.atomic_write_bytes(target, result.text.encode("utf-8"))
+        self.reads.record(target)
         old_lines = len(old_snippet.splitlines())
         new_lines = len(new_snippet.splitlines())
+        times = f" x{result.count}" if result.count > 1 else ""
         self.changes.record(
             "patch",
             path,
-            f"-{old_lines} +{new_lines} lines",
+            f"-{old_lines} +{new_lines} lines{times}",
             old_snippet=old_snippet,
             new_snippet=new_snippet,
-            pre_text=text,
-            post_text=updated,
-            old_start_line=old_start_line,
+            pre_text=text.replace("\r\n", "\n"),
+            post_text=result.text.replace("\r\n", "\n"),
+            old_start_line=result.first_line,
         )
-        return True
+        return result
+
+    def apply_patch(
+        self,
+        path: str,
+        old_snippet: str,
+        new_snippet: str,
+        backup: bool = True,
+        replace_all: bool = False,
+    ) -> bool:
+        """
+        Replace old_snippet with new_snippet in the file (it must match exactly
+        once unless ``replace_all``). Returns True if a replacement was made and
+        False if the snippet was not found; an ambiguous snippet raises
+        ``EditRefused``.
+        """
+        result = self.edit_file(path, old_snippet, new_snippet, replace_all, backup)
+        if result.ok:
+            return True
+        if result.kind == "ambiguous":
+            raise EditRefused(result.message)
+        return False
 
     def delete_file(self, path: str) -> bool:
         """
