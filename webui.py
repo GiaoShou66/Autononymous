@@ -86,17 +86,9 @@ def _is_tool_protocol_message(content: str) -> bool:
 
 
 def _load_project_instructions(project_root: Path) -> str:
-    blocks: list[str] = []
-    for name in PROJECT_INSTRUCTION_FILES:
-        path = project_root / name
-        if path.is_file():
-            try:
-                text = path.read_text(encoding="utf-8").strip()
-            except OSError:
-                continue
-            if text:
-                blocks.append(f"# From {name}\n{text}")
-    return "\n\n".join(blocks)
+    from cli import _load_project_instructions as load
+
+    return load(project_root)
 
 
 def build_agent(project_path: Optional[Path]) -> Agent:

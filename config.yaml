@@ -114,6 +114,22 @@ compact_threshold: 40
 # seconds to sleep between cycles (0 = run back-to-back).
 loop_max_cycles: 10
 loop_interval_seconds: 0
+# Instruction files. Read from your home folder (~ and ~/.autononymous, when
+# instructions_from_home is true), the repository root, and every folder from
+# there down to the working directory; the most specific comes last. "@path"
+# inside a file imports another file, up to instruction_import_hops levels.
+instruction_files: [CLAUDE.md, AGENTS.md, GEMINI.md, .agentrules, AGENT.md]
+instruction_import_hops: 4
+instructions_from_home: true
+# Path-scoped rules: .agent/rules/*.md with front matter `paths: ["src/**/*.py"]`
+# join the instructions the first time a matching file is read or edited
+# (a rule without paths is always on).
+path_rules: true
+# Memory as a MEMORY.md index (in every prompt, capped at 200 lines / 25 KB) plus
+# topic files the model opens with read_memory. memory_dir "" = <project>/.agent/memory.
+# Lessons from .agent_memory.json move into MEMORY.md on first use.
+memory_index: true
+memory_dir: ""
 # Hooks (.agent/settings.json in the project, plus ~/.autononymous/settings.json
 # for every project when global_hooks is true). Hook output longer than
 # hook_output_max_chars is saved under ~/.autononymous/hook-output/ and the model

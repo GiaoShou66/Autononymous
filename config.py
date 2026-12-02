@@ -76,6 +76,14 @@ class Config:
     web_host: str = "127.0.0.1"
     #: Verification (verify.py): roll back edits that break a parseable file.
     verify_rollback: bool = True
+    #: Memory: MEMORY.md index + topic files (memory.py); memory_dir "" = <project>/.agent/memory.
+    memory_index: bool = True
+    memory_dir: str = ""
+    #: Instruction files (core/rules.py) and .agent/rules path-scoped rules.
+    instruction_files: tuple = ("CLAUDE.md", "AGENTS.md", "GEMINI.md", ".agentrules", "AGENT.md")
+    instruction_import_hops: int = 4
+    instructions_from_home: bool = True
+    path_rules: bool = True
     #: Hooks: output longer than this is saved to a file; global hooks from ~/.autononymous/settings.json.
     hook_output_max_chars: int = 3000
     global_hooks: bool = True
@@ -428,6 +436,21 @@ def load_config(
     )
 
     verify_rollback = _get_bool(yaml_cfg, "verify_rollback", "AI_AGENT_VERIFY_ROLLBACK", True)
+    memory_index = _get_bool(yaml_cfg, "memory_index", "AI_AGENT_MEMORY_INDEX", True)
+    memory_dir = str(os.environ.get("AI_AGENT_MEMORY_DIR") or yaml_cfg.get("memory_dir") or "")
+    import memory as _memory
+
+    _memory.configure(memory_index, memory_dir)
+    raw_files = os.environ.get("AI_AGENT_INSTRUCTION_FILES") or yaml_cfg.get("instruction_files")
+    if isinstance(raw_files, str):
+        raw_files = [part.strip() for part in raw_files.split(",")]
+    from core import rules as _rules
+
+    instruction_files = tuple(str(f).strip() for f in (raw_files or []) if str(f).strip()) or _rules.DEFAULT_INSTRUCTION_FILES
+    instruction_import_hops = max(0, _get_int(yaml_cfg, "instruction_import_hops", "AI_AGENT_INSTRUCTION_IMPORT_HOPS", 4))
+    instructions_from_home = _get_bool(yaml_cfg, "instructions_from_home", "AI_AGENT_INSTRUCTIONS_FROM_HOME", True)
+    path_rules = _get_bool(yaml_cfg, "path_rules", "AI_AGENT_PATH_RULES", True)
+    _rules.configure(instruction_files, instruction_import_hops, instructions_from_home, path_rules)
     hook_output_max_chars = max(200, _get_int(yaml_cfg, "hook_output_max_chars", "AI_AGENT_HOOK_OUTPUT_MAX_CHARS", 3000))
     global_hooks = _get_bool(yaml_cfg, "global_hooks", "AI_AGENT_GLOBAL_HOOKS", True)
     import hooks as _hooks
@@ -493,6 +516,12 @@ def load_config(
     return Config(
         verify_rollback=verify_rollback,
         sandbox_mode=sandbox_mode,
+        memory_index=memory_index,
+        memory_dir=memory_dir,
+        instruction_files=instruction_files,
+        instruction_import_hops=instruction_import_hops,
+        instructions_from_home=instructions_from_home,
+        path_rules=path_rules,
         hook_output_max_chars=hook_output_max_chars,
         global_hooks=global_hooks,
         lsp_diagnostics=lsp_diagnostics,

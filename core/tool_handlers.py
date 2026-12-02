@@ -374,9 +374,29 @@ def remember(agent: Any, arguments: Dict[str, Any]) -> str:
     if not agent.memory:
         return "Persistent memory is not enabled."
     note = arguments.get("note", "")
+    topic = str(arguments.get("topic") or "").strip()
+    if topic and getattr(agent.memory, "index_dir", None) is not None:
+        saved = agent.memory.add_topic_note(topic, note)
+        if saved:
+            return f"Remembered under topic {topic!r} ({saved}), linked from the memory index."
+        return "Nothing saved (note or topic was empty, or the file could not be written)."
     if agent.memory.add_lesson(note):
         return f"Remembered: {note.strip()}"
     return "Nothing saved (note was empty or already remembered)."
+
+
+def read_memory(agent: Any, arguments: Dict[str, Any]) -> str:
+    memory = agent.memory
+    if not memory or getattr(memory, "index_dir", None) is None:
+        return "Topic memory is not enabled (memory_index is off or memory is disabled)."
+    topic = str(arguments.get("topic") or "").strip()
+    if not topic:
+        topics = memory.topics()
+        return ("Memory topics: " + ", ".join(topics)) if topics else "No memory topics yet."
+    text = memory.read_topic(topic)
+    if text is None:
+        return f"No memory topic {topic!r}. Topics: {', '.join(memory.topics()) or 'none'}."
+    return text
 
 
 def add_task(agent: Any, arguments: Dict[str, Any]) -> str:
@@ -522,6 +542,7 @@ HANDLERS = {
     "git_commit": git_commit,
     # -- state ---------------------------------------------------------
     "remember": remember,
+    "read_memory": read_memory,
     "add_task": add_task,
     "update_task": update_task,
     "list_tasks": list_tasks,

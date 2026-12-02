@@ -871,6 +871,14 @@ TOOL_SCHEMAS = [
                         "type": "string",
                         "description": "A concise, self-contained lesson or fact to remember.",
                     },
+                    "topic": {
+                        "type": "string",
+                        "description": (
+                            "Optional. File the note under this topic: it goes to its own "
+                            "file, linked from the memory index, and is read on demand "
+                            "instead of riding in every prompt. Use for longer details."
+                        ),
+                    },
                 },
                 "required": ["note"],
             },
@@ -954,6 +962,20 @@ TOOL_SCHEMAS = [
                     },
                 },
                 "required": ["task"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_memory",
+            "description": (
+                "Open a memory topic file linked from the memory index (e.g. the "
+                "'testing' in [testing](testing.md)). Without a topic, lists the topics."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"topic": {"type": "string", "description": "Topic name or file name."}},
             },
         },
     },
@@ -1499,6 +1521,9 @@ class Agent:
     # Command sandbox (core/sandbox.py): auto | off | read-only | workspace-write.
     # auto = off interactively, workspace-write in /loop and /autonomous.
     sandbox_mode: str = "auto"
+    # Path-scoped rules (.agent/rules/*.md); None follows config.yaml path_rules.
+    path_rules: Optional[bool] = None
+    _rules: Optional[Any] = field(default=None, repr=False)
     lsp_timeout: float = 20.0
     _loop_detector: Optional[Any] = field(default=None, repr=False)
     # Most nudges one turn will send before giving up on a loop.
@@ -1577,6 +1602,10 @@ class Agent:
             gate = SandboxGate(self.tools.project_root, self.sandbox_mode, lambda: self.unattended)
             self.tools.sandbox_gate = gate
             self.tools.jobs.gate = gate
+        from core import rules as _rules
+
+        if self.path_rules if self.path_rules is not None else _rules.PATH_RULES:
+            self._rules = _rules.RuleSet.load(self.tools.project_root)
         self.tool_registry = build_tool_registry(self)
         self.tool_dispatcher = ToolDispatcher(create_tool_registry(self))
         # Initialize permission checker (Phase 1 security fix)
@@ -2466,6 +2495,9 @@ class Agent:
                 "Older turns were compacted to save context. What they covered:\n"
                 + self.session_summary
             )
+        rules_block = self._rules.render() if self._rules is not None else ""
+        if rules_block:
+            dynamic.append(rules_block)
         working_block = self._render_working_memory()
         if working_block:
             dynamic.append(working_block)
@@ -2798,7 +2830,34 @@ class Agent:
                 self._hook_notices.append(post.system_message)
         if pre_context:
             result = f"{result}\n\n[PreToolUse hook context] {pre_context}"
+        result = self._activate_rules(name, arguments, result)
         return self._spill_large_result(name, result)
+
+    #: Tools whose ``path`` argument activates path-scoped rules.
+    _RULE_TRIGGER_TOOLS = frozenset({
+        "read_file", "read_lines", "write_file", "apply_patch", "delete_code",
+        "get_outline", "validate_syntax",
+    })
+
+    def _activate_rules(self, name: str, arguments: Any, result: str) -> str:
+        """Turn on .agent/rules entries whose ``paths`` match the file just read or edited.
+
+        Their text joins the system prompt from the next model call on (it
+        survives compaction there); the tool result only says which ones.
+        """
+        if self._rules is None or name not in self._RULE_TRIGGER_TOOLS or not isinstance(arguments, dict):
+            return result
+        path = arguments.get("path")
+        if not path:
+            return result
+        fresh = self._rules.activate_for(str(path))
+        if not fresh:
+            return result
+        names = ", ".join(rule.name for rule in fresh)
+        return (
+            f"{result}\n\n[Project rules now in effect for {path}: {names}. "
+            "Their text is under 'Project rules' in your instructions.]"
+        )
 
     def _permission_request_hook(self, name: str, arguments: dict, detail: str) -> str:
         """Run PermissionRequest hooks at the point a person would be asked.

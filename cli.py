@@ -85,18 +85,19 @@ CUSTOM_COMMANDS_DIR = ".commands"
 
 
 def _load_project_instructions(project_root: Path) -> str:
-    """Read CLAUDE.md / AGENTS.md style project rules from the project root."""
-    blocks: list[str] = []
-    for name in PROJECT_INSTRUCTION_FILES:
-        path = project_root / name
-        if path.is_file():
-            try:
-                text = path.read_text(encoding="utf-8").strip()
-            except OSError:
-                continue
-            if text:
-                blocks.append(f"# From {name}\n{text}")
-    return "\n\n".join(blocks)
+    """CLAUDE.md / AGENTS.md / GEMINI.md from ~, the repo root and each folder down to here.
+
+    See core/rules.py: ``@path`` imports are followed, and the working directory
+    counts only when it is inside the project.
+    """
+    from core import rules
+
+    cwd = Path.cwd()
+    try:
+        cwd.resolve().relative_to(Path(project_root).resolve())
+    except ValueError:
+        cwd = Path(project_root)
+    return rules.load_configured(Path(project_root), cwd)
 
 
 def _load_custom_commands(project_root: Path) -> dict[str, str]:

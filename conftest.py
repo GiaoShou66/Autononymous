@@ -25,6 +25,8 @@ def _isolated_autonomous_home(tmp_path_factory):
     home = tmp_path_factory.mktemp("autonomous_home")
     previous = os.environ.get("AUTONOMOUS_HOME")
     os.environ["AUTONOMOUS_HOME"] = str(home)
+    # Instruction files in the real home folder (~/AGENTS.md ...) must not leak into tests.
+    os.environ["AUTONOMOUS_USER_HOME"] = str(home)
     yield home
     if previous is None:
         os.environ.pop("AUTONOMOUS_HOME", None)

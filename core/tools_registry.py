@@ -108,6 +108,7 @@ TOOL_META: Dict[str, Dict[str, Any]] = {
     "git_commit": dict(WRITE, search_hint="commit staged changes"),
     # -- state ----------------------------------------------------------
     "remember": dict(QUIET_WRITE, search_hint="save a durable lesson to memory"),
+    "read_memory": dict(READ, search_hint="open a memory topic file from the index"),
     # The task list is how a plan is recorded, so plan mode must allow writing
     # to it - its own refusal message tells the model to use add_task.
     "add_task": dict(
