@@ -74,6 +74,11 @@ class Config:
     env_passthrough: list[str] = field(default_factory=list)
     #: Web panel bind address. Loopback by default; 0.0.0.0 exposes the panel.
     web_host: str = "127.0.0.1"
+    #: Daemon (core/daemon.py): bind address, port, session cap, approval wait (seconds).
+    daemon_host: str = "127.0.0.1"
+    daemon_port: int = 8766
+    daemon_max_sessions: int = 8
+    daemon_approval_timeout: int = 300
     #: Verification (verify.py): roll back edits that break a parseable file.
     verify_rollback: bool = True
     #: Memory: MEMORY.md index + topic files (memory.py); memory_dir "" = <project>/.agent/memory.
@@ -544,6 +549,16 @@ def load_config(
         require_read_before_edit=require_read_before_edit,
         env_passthrough=env_passthrough,
         web_host=web_host,
+        daemon_host=(
+            os.environ.get("AI_AGENT_DAEMON_HOST", "").strip()
+            or str(yaml_cfg.get("daemon_host") or "").strip()
+            or "127.0.0.1"
+        ),
+        daemon_port=_get_int(yaml_cfg, "daemon_port", "AI_AGENT_DAEMON_PORT", 8766),
+        daemon_max_sessions=_get_int(yaml_cfg, "daemon_max_sessions", "AI_AGENT_DAEMON_MAX_SESSIONS", 8),
+        daemon_approval_timeout=_get_int(
+            yaml_cfg, "daemon_approval_timeout", "AI_AGENT_DAEMON_APPROVAL_TIMEOUT", 300
+        ),
         permission_mode=permission_mode,
         auto_use_skills=_get_bool(yaml_cfg, "auto_use_skills", "AI_AGENT_AUTO_SKILLS", True),
         typing_animation=_get_bool(yaml_cfg, "typing_animation", "AI_AGENT_TYPING", True),

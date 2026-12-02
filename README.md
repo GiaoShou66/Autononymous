@@ -103,6 +103,38 @@ unattended (`sandbox_mode: auto` sandboxes commands). Each run is saved as a new
 session. Exit codes: `0` answered, `1` the turn did not finish or the reply did
 not match the schema, `2` bad arguments.
 
+### Daemon (`daemon.py`)
+
+`python daemon.py` keeps agent sessions alive in one process so several clients
+can share them. It listens on `daemon_host`:`daemon_port` (`127.0.0.1:8766`;
+`--port 0` picks a free one) and writes host, port, a random token and its pid to
+`~/.autononymous/daemon.json`. As with the web panel, every request needs that
+token (`X-Agent-Token` or `Authorization: Bearer`, or set
+`AUTONOMOUS_DAEMON_TOKEN`) and a `Host` header naming this machine.
+`python daemon.py --stdio` speaks the same protocol over stdin/stdout instead.
+
+The protocol is JSON-RPC 2.0 (`POST /rpc`, or one message per line on stdio):
+`initialize`, `session/new {cwd}`, `session/list`,
+`session/send {sessionId, text, mode}`, `session/approve {sessionId, requestId, allow}`,
+`session/events {sessionId, since}`, `session/close {sessionId}`. Events
+(`turn_start`, `text`, `tool_use`, `approval_request`, `turn_end`, `idle`, ...)
+stream from `GET /events?session=ID&since=N` as Server-Sent Events, or arrive
+as `session/event` notifications on stdio. `core.daemon.DaemonClient` is a
+small Python client that finds the daemon through `daemon.json`.
+
+Messages sent while a turn runs:
+
+- `mode: "followup"` (default) waits until the turn ends, then runs as the next turn.
+- `mode: "steer"` goes into the running turn: it is added to the conversation
+  right after the current batch of tool calls, so the model sees it before its
+  next step. Steering that arrives after the last tool batch runs as a follow-up.
+
+When a tool needs approval the turn sends `approval_request` and waits
+`daemon_approval_timeout` (300) seconds for `session/approve`; no answer means
+refused. At most `daemon_max_sessions` (8) sessions run at once. Untrusted
+project hooks stay off. The CLI, web panel and ACP server still run their own
+agents; they do not connect to the daemon yet.
+
 ### Web Panel (`web/server.py`)
 
 A Flask server with a browser chat UI (`web/index.html`, `index.js`,
@@ -476,6 +508,8 @@ Everything lives in `config.yaml`. Key sections:
   `enable_loops`, `enable_task_decomposition`, `enable_self_correction`,
   `enable_streaming`, plus their `max_*` / timeout counterparts
 - **Security**: `web_host`, `env_passthrough` (see [Security](#security))
+- **Daemon**: `daemon_host`, `daemon_port`, `daemon_max_sessions`, `daemon_approval_timeout`
+  (see [Daemon](#daemon-daemonpy))
 - **Editing & sessions**: `require_read_before_edit`, `checkpoints`, `checkpoint_dir`,
   `checkpoint_timeout`, `context_window`, `loop_detection`, `loop_tool_repeat`,
   `loop_llm_check`, `loop_check_model` (see [Editing, undo and long sessions](#editing-undo-and-long-sessions))
@@ -489,6 +523,7 @@ Autononymous/
 ├── agent.py              # Core agent loop, tool dispatch, hooks/memory wiring
 ├── cli.py                # Terminal REPL
 ├── acp_server.py         # Agent Client Protocol server for editors (Zed, JetBrains, ...)
+├── daemon.py             # Shared-session daemon (core/daemon.py: JSON-RPC, HTTP/SSE, steering)
 ├── webui.py               # Starlette web backend — currently broken, see above
 ├── web/
 │   ├── server.py          # Flask web backend (start_web_panel.bat/.sh) — the working one
@@ -510,6 +545,8 @@ Autononymous/
 ├── core/sandbox.py, sandbox_win.py # Command sandbox (bwrap / sandbox-exec / Windows restricted token)
 ├── core/subagents.py, worktree.py  # Background subagents, git worktree isolation
 ├── core/tool_search.py             # BM25 tool discovery (search_tools / load_tools)
+├── core/headless.py                # cli.py -p: one prompt, text/json/stream-json, --json-schema
+├── core/rules.py                   # Instruction files, @imports, .agent/rules path rules
 ├── core/lsp.py                     # Minimal LSP client for get_diagnostics
 ├── skills/                         # Bundled skill definitions
 ├── LICENSE                          # MIT

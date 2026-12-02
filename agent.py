@@ -1502,6 +1502,10 @@ class Agent:
     # True while a /loop or /autonomous run is driving the agent with nobody at
     # the keyboard: a detected loop then nudges the model instead of asking.
     unattended: bool = field(default=False, repr=False)
+    # Steering: messages sent while a turn runs (core/daemon.py). They join the
+    # conversation after the current tool batch; see steer()/pop_steering().
+    _steering: List[str] = field(default_factory=list, repr=False)
+    _steering_lock: Any = field(default_factory=threading.Lock, repr=False)
     # Subagent caps (config: subagents.max_concurrent / subagents.max_depth).
     subagent_max_concurrent: int = 4
     subagent_max_depth: int = 2
@@ -3686,6 +3690,19 @@ class Agent:
                 on_retry(attempt, last_error)
             time.sleep(delay)
 
+    def steer(self, text: str) -> None:
+        """Queue a message for the running turn; it is added after the current tool batch."""
+        text = (text or "").strip()
+        if text:
+            with self._steering_lock:
+                self._steering.append(text)
+
+    def pop_steering(self) -> List[str]:
+        """Take every queued steering message (empty when there is none)."""
+        with self._steering_lock:
+            taken, self._steering[:] = list(self._steering), []
+        return taken
+
     def ask(
         self,
         user_content: str,
@@ -4055,6 +4072,16 @@ class Agent:
                     if tc.get("id"):
                         tool_message["tool_call_id"] = tc["id"]
                     self.history.append(tool_message)
+
+                # Steering: what the user sent while these tools ran joins the
+                # conversation now, before the model's next step.
+                steered = self.pop_steering()
+                if steered:
+                    self.history.append({
+                        "role": "user",
+                        "content": "[Message from the user while you were working]\n"
+                        + "\n\n".join(steered),
+                    })
 
                 state.record(CONTINUE_TOOL_CALLS, describe_tool_calls(tool_calls))
 

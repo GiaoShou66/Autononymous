@@ -203,6 +203,13 @@ require_read_before_edit: true
 # Web panel bind address. Loopback by default; "0.0.0.0" exposes the panel to
 # your network (the per-run token is then the only protection). See README.
 web_host: "127.0.0.1"
+# Daemon (python daemon.py): sessions shared by several clients over HTTP/SSE
+# (token in ~/.autononymous/daemon.json) or stdio JSON-RPC (--stdio). A turn
+# waiting for approval is refused after daemon_approval_timeout seconds.
+daemon_host: "127.0.0.1"
+daemon_port: 8766
+daemon_max_sessions: 8
+daemon_approval_timeout: 300
 # Environment variables that child processes (run_command, background jobs,
 # hooks, run_python) may inherit even though their names look secret. Anything
 # matching TOKEN|SECRET|PASSWORD|KEY|CREDENTIAL is otherwise removed.
