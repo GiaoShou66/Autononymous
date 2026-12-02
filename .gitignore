@@ -13,6 +13,7 @@ venv/
 # Local agent state (memory, saved sessions, REPL history, file backups,
 # web panel file uploads)
 .agent_memory.json
+.agent/memory/
 .agent_sessions/
 .agent_repl_history
 .agent_prompt_history
