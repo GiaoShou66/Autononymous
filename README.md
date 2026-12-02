@@ -366,6 +366,54 @@ model is told to change strategy; interactively you are asked. `loop_llm_check`
 `fast_model`), halting above 90% confidence. Tool-call arguments that are not
 valid JSON are reported back to the model instead of becoming `{}`.
 
+## Subagents, sandbox, verification and tool discovery
+
+### Subagents
+
+`spawn_agent` runs a subagent in the background by default (`run_in_background: true`) and returns an id at once. When it finishes, a notice rides on your next message; `agent_result` fetches the answer (`wait: true` blocks until it is done). `run_in_background: false` blocks and returns the answer directly, as before.
+
+- `isolation: worktree` gives the subagent its own git worktree under `.autononymous/wt/<id>` (uncommitted edits to tracked files are carried over). Its edits never touch your checkout; the result includes the diff, and `apply_agent` merges it back (`git apply`, then `--3way`) or throws it away (`discard: true`). A conflicting apply keeps the worktree so nothing is lost.
+- `resume_from: <id>` continues a finished subagent with its history.
+- Caps: `subagents.max_concurrent` (default 4) background subagents at once, `subagents.max_depth` (default 2) levels of subagents spawning subagents.
+- A subagent is never looser than its parent: plan mode, approval and sandbox mode carry down; a background subagent has nobody to ask, so anything that needs approval is refused.
+
+### Command sandbox
+
+`sandbox_mode` limits where `run_command`, background jobs and the `run_python` worker can write:
+
+| Mode | Commands may write to |
+|------|----------------------|
+| `off` | anywhere you can |
+| `read-only` | a private temp dir only |
+| `workspace-write` | the project and a private temp dir; `.git` and `.autononymous` stay read-only |
+| `auto` (default) | `off` in an interactive session, `workspace-write` in `/loop` and `/autonomous` |
+
+The private temp dir is `~/.autononymous/sandbox-tmp/<hash>`; `TEMP`, `TMP` and `TMPDIR` point at it.
+
+Backends, none of which are installed for you:
+
+- **Windows**: built in (ctypes, no dependencies). Commands run on a restricted token (`CreateRestrictedToken` with `DISABLE_MAX_PRIVILEGE | LUA_TOKEN | WRITE_RESTRICTED`) whose restricting SIDs are a per-workspace synthetic SID kept in `~/.autononymous/sandbox.json`, Everyone and your logon SID. The project and temp dir get an inheritable ACE that lets that SID write; `.git` and `.autononymous` get a deny ACE. The first sandboxed command in a big project takes a moment while Windows propagates that ACE. Each command runs in a Job Object that kills everything it started when it ends. The command shares the agent's console (a restricted process cannot create one of its own); an agent started without a console allocates a hidden one.
+- **Linux**: `bwrap` (bubblewrap, e.g. `apt install bubblewrap`): `/` bound read-only, project and temp writable, `--unshare-pid`.
+- **macOS**: `sandbox-exec` with a deny-by-default profile that allows writes only under the project and temp dir.
+
+If no backend works, `/loop` and `/autonomous` refuse to run commands (fail closed) and say why; an interactive session warns once and runs them unsandboxed. While the sandbox is on, deleting a file through a symlink or junction inside the project is refused.
+
+Not covered yet: **network access is not blocked**, reads are not limited (a command can read anything you can), MCP servers and the agent's own file tools are not sandboxed (they are governed by approval, plan mode and `restrict_to_project`). On Windows, a project folder whose ACL grants write only through `OWNER RIGHTS` (what Python's `mkdir(mode=0o700)` creates) is not writable from the sandbox; normal folders inherit an ACE for your user and work.
+
+### Verification
+
+Three tiers check what the agent writes:
+
+1. **Always**: Python, JSON and YAML are parsed after every write; JavaScript with `node --check` when Node is installed. An edit that turns a file that parsed into one that does not is **rolled back** byte for byte, and the model is told why (`verify_rollback: true`). An already broken file may stay broken.
+2. **tree-sitter** (optional, `pip install tree-sitter-language-pack`): the same rollback rule for about 20 more languages (JS/TS, Go, Rust, Java, C/C++, Ruby, PHP, C#, ...), and symbol outlines (`get_outline`) for non-Python files. `verify_treesitter: off` disables it.
+3. **Language server** (optional): `get_diagnostics` asks pyright, `ruff server` or `typescript-language-server` (whichever is on `PATH`) for type and lint errors in the files you changed, keeping only diagnostics inside the project. Language servers are slow to start, so this runs only when asked, or after `git_commit` with `lsp_diagnostics: on`. `lsp_timeout` (default 20 s) bounds each run.
+
+### Tool discovery and skills
+
+With more than `tool_discovery_threshold` (12) tools in total, which is always the case with the built-ins, only the core tools are sent to the model: file read/write/patch, grep, list, `run_command` and the task list, plus `search_tools`, `load_tools` and `read_skill`. The model finds the rest by describing what it needs (`search_tools("fetch a web page")`, BM25 over names, hints and descriptions) and loads them with `load_tools`. Loaded tools are appended in load order, so the tool list only ever grows at the end and a provider's prompt cache stays valid. MCP tools are discovered the same way. `tool_discovery: off` sends every tool every time (the old behaviour); `on` forces discovery even with few tools.
+
+Skills are listed in the prompt by name and description only; `read_skill` returns the full instructions. Skills selected for a request (named, or matched automatically) are still inlined, but their bodies share a budget of `min(skill_budget_tokens, skill_budget_percent × context window)` tokens (20 000 and 15 % by default). When the selection is over budget, the largest skill is listed as name-only until it fits.
+
 ## Configuration
 
 Everything lives in `config.yaml`. Key sections:
@@ -398,7 +446,7 @@ Autononymous/
 │   ├── index.html, index.js, styles.css
 ├── autonomous.py         # /continuous, /iterate, /autonomous, /stream, /autocorrect
 ├── models.py              # Ollama / Anthropic / DeepSeek / OpenRouter / CommandCode / lmarena2api / custom backends, hybrid routing
-├── verify.py               # Compiler-in-the-loop syntax checks
+├── verify.py               # Syntax checks, tree-sitter parsing/outlines, edit rollback rule
 ├── reasoning.py             # Reflection loop + best-of-N
 ├── sft_export.py              # Saved sessions -> chat-SFT JSONL
 ├── config.py / config.yaml / .env.local   # Configuration + secrets
@@ -410,6 +458,10 @@ Autononymous/
 ├── media.py                     # Image/audio/video analysis
 ├── mcp_client.py                 # MCP server connections
 ├── diffutil.py                    # Shared diff computation
+├── core/sandbox.py, sandbox_win.py # Command sandbox (bwrap / sandbox-exec / Windows restricted token)
+├── core/subagents.py, worktree.py  # Background subagents, git worktree isolation
+├── core/tool_search.py             # BM25 tool discovery (search_tools / load_tools)
+├── core/lsp.py                     # Minimal LSP client for get_diagnostics
 ├── skills/                         # Bundled skill definitions
 ├── LICENSE                          # MIT
 └── requirements.txt
