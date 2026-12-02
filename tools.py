@@ -449,6 +449,12 @@ class ProjectTools:
         target = self._resolve_path(path)
         if not target.exists():
             raise FileNotFoundError(f"File not found: {target}")
+        if target.suffix != ".py":
+            import verify
+
+            ts_outline = verify.outline(target, target.read_text(encoding="utf-8", errors="replace"))
+            if ts_outline:
+                return ts_outline
         
         if target.suffix == ".py":
             try:

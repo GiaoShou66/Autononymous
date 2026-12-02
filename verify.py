@@ -85,3 +85,150 @@ def _check_node(path: Path) -> Optional[str]:
     if proc.returncode != 0:
         return (proc.stderr or proc.stdout).strip()[:MAX_ERROR_CHARS] or "JavaScript syntax error"
     return None
+
+
+# ---------------------------------------------------------------------------
+# Tier 2: tree-sitter (optional: pip install tree-sitter-language-pack)
+# ---------------------------------------------------------------------------
+
+#: File extension -> tree-sitter grammar name.
+TREE_SITTER_LANGUAGES = {
+    ".py": "python", ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+    ".jsx": "javascript", ".ts": "typescript", ".tsx": "tsx", ".go": "go", ".rs": "rust",
+    ".java": "java", ".c": "c", ".h": "c", ".cc": "cpp", ".cpp": "cpp", ".hpp": "cpp",
+    ".rb": "ruby", ".php": "php", ".cs": "c_sharp", ".kt": "kotlin", ".swift": "swift",
+    ".sh": "bash", ".json": "json", ".css": "css", ".html": "html",
+}
+#: Node types that define a named symbol, per the usual grammar naming.
+_SYMBOL_HINTS = ("function", "method", "class", "struct", "interface", "enum", "trait", "impl", "module")
+_treesitter_mode = "auto"
+_parsers: dict = {}
+
+
+def set_treesitter_mode(mode: str) -> None:
+    """``auto`` uses tree-sitter when installed; ``off`` never does."""
+    global _treesitter_mode
+    _treesitter_mode = "off" if str(mode).strip().lower() in ("off", "false", "no", "0") else "auto"
+
+
+def treesitter_parser(path: Path):
+    """A parser for ``path``'s language, or None (not installed / off / unsupported)."""
+    if _treesitter_mode == "off":
+        return None
+    language = TREE_SITTER_LANGUAGES.get(path.suffix.lower())
+    if language is None:
+        return None
+    if language not in _parsers:
+        try:
+            from tree_sitter_language_pack import get_parser
+
+            _parsers[language] = get_parser(language)
+        except Exception:
+            _parsers[language] = None
+    return _parsers[language]
+
+
+def _first_error(node):
+    """The first ERROR or MISSING node in document order, or None."""
+    if not node.has_error:
+        return None
+    if node.type == "ERROR" or node.is_missing:
+        return node
+    for child in node.children:
+        found = _first_error(child)
+        if found is not None:
+            return found
+    return node  # has_error but no leaf to point at: the node itself
+
+
+def treesitter_error(path: Path, text: str) -> Optional[str]:
+    """First syntax error tree-sitter finds in ``text``; None if clean or unavailable."""
+    parser = treesitter_parser(path)
+    if parser is None:
+        return None
+    tree = parser.parse(text.encode("utf-8", errors="replace"))
+    bad = _first_error(tree.root_node)
+    if bad is None:
+        return None
+    row, col = bad.start_point
+    what = f"missing {bad.type}" if bad.is_missing else "unexpected syntax"
+    snippet = text.splitlines()[row].strip()[:120] if row < len(text.splitlines()) else ""
+    return f"syntax error: {what} (line {row + 1}, column {col + 1})" + (f"\n    {snippet}" if snippet else "")
+
+
+def parses(path: Path, text: str) -> Optional[bool]:
+    """Does ``text`` parse as ``path``'s language? None when nothing can tell.
+
+    Python, JSON and YAML use their own parsers (always available); other
+    languages need tree-sitter.
+    """
+    suffix = path.suffix.lower()
+    if suffix == ".py":
+        try:
+            compile(text, str(path), "exec", dont_inherit=True)
+        except (SyntaxError, ValueError):
+            return False
+        return True
+    if suffix == ".json":
+        try:
+            json.loads(text)
+        except json.JSONDecodeError:
+            return False
+        return True
+    if suffix in {".yaml", ".yml"}:
+        try:
+            import yaml
+
+            yaml.safe_load(text)
+        except ImportError:
+            return None
+        except Exception:
+            return False
+        return True
+    if treesitter_parser(path) is None:
+        return None
+    return treesitter_error(path, text) is None
+
+
+def parse_regression(path: Path, before: Optional[str], after: str) -> Optional[str]:
+    """If the file parsed before an edit and no longer does, say how it broke.
+
+    This is the rule behind the automatic rollback: an edit may leave a file
+    that was already broken broken, but it may not break one that was fine.
+    """
+    if before is None or parses(path, before) is not True:
+        return None
+    if parses(path, after) is not False:
+        return None
+    if path.suffix.lower() == ".py":
+        try:
+            compile(after, str(path), "exec", dont_inherit=True)
+        except SyntaxError as exc:
+            where = f"line {exc.lineno}" if exc.lineno else "unknown line"
+            return f"SyntaxError: {exc.msg} ({where})"
+    return treesitter_error(path, after) or "the file no longer parses"
+
+
+def outline(path: Path, text: str) -> Optional[str]:
+    """Symbol outline from tree-sitter, or None when it cannot be built."""
+    parser = treesitter_parser(path)
+    if parser is None:
+        return None
+    tree = parser.parse(text.encode("utf-8", errors="replace"))
+    lines: list = []
+
+    def visit(node, depth: int) -> None:
+        kind = node.type
+        if any(hint in kind for hint in _SYMBOL_HINTS) and not kind.endswith(("_body", "_list", "_clause")):
+            name_node = node.child_by_field_name("name")
+            if name_node is not None:
+                label = kind.replace("_definition", "").replace("_declaration", "").replace("_item", "")
+                lines.append(f"{'  ' * depth}{label}: {name_node.text.decode('utf-8', 'replace')} (line {node.start_point[0] + 1})")
+                depth += 1
+        for child in node.children:
+            visit(child, depth)
+
+    visit(tree.root_node, 0)
+    if not lines:
+        return f"No symbols found in {path.name}."
+    return f"Outline of {path.name}:\n" + "\n".join(lines[:300])

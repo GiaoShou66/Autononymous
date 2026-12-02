@@ -960,6 +960,24 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "get_diagnostics",
+            "description": (
+                "Ask the project's language server (pyright, ruff, typescript-language-server, "
+                "whichever is installed) for type and lint errors. Slow to start, so use it at "
+                "milestones, not after every edit. Without paths it checks the files you changed."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "paths": {"type": "array", "items": {"type": "string"},
+                              "description": "Files to check (default: files changed this session)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "search_tools",
             "description": (
                 "Search the tools that are not loaded yet by what they do (e.g. 'fetch a "
@@ -1474,6 +1492,11 @@ class Agent:
     # Skill bodies share this many tokens: min(skill_budget_tokens, 15% of the window).
     skill_budget_tokens: int = 20000
     skill_budget_percent: float = 0.15
+    # Roll an edit back when it turns a parseable file into an unparseable one.
+    verify_rollback: bool = True
+    # Language-server diagnostics: "off" (only on request) or "on" (also appended to git_commit).
+    lsp_diagnostics: str = "off"
+    lsp_timeout: float = 20.0
     _loop_detector: Optional[Any] = field(default=None, repr=False)
     # Most nudges one turn will send before giving up on a loop.
     max_loop_nudges: int = 3

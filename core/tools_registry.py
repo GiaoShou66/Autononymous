@@ -121,6 +121,7 @@ TOOL_META: Dict[str, Dict[str, Any]] = {
     "spawn_agent": dict(
         WRITE, search_hint="delegate a task to a subagent, in the background or a git worktree"
     ),
+    "get_diagnostics": dict(READ, search_hint="type errors lint language server pyright"),
     "search_tools": dict(READ, search_hint="find tools by what they do"),
     "load_tools": dict(
         QUIET_WRITE, allowed_in_plan_mode=True, search_hint="make found tools callable"

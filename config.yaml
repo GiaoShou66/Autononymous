@@ -114,6 +114,16 @@ compact_threshold: 40
 # seconds to sleep between cycles (0 = run back-to-back).
 loop_max_cycles: 10
 loop_interval_seconds: 0
+# Verification. Tier 1 (always): instant syntax checks after every write. verify_rollback
+# undoes an edit that turns a file that parsed into one that does not. Tier 2:
+# tree-sitter parsing and symbol outlines for non-Python files when
+# `pip install tree-sitter-language-pack` is present ("off" disables it). Tier 3:
+# language-server diagnostics (pyright, ruff, typescript-language-server, whichever is
+# on PATH) via the get_diagnostics tool; lsp_diagnostics: on also appends them to git_commit.
+verify_rollback: true
+verify_treesitter: auto
+lsp_diagnostics: off
+lsp_timeout: 20
 # Tool discovery. With more than tool_discovery_threshold tools (built-in plus
 # MCP) only the core tools are sent; the model finds the rest with search_tools
 # and loads them with load_tools. "off" always sends everything, "on" always

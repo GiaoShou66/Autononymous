@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+import verify
 from core.edit_engine import EditRefused
 from data_analysis import analyze_dataset
 from media import analyze_media, analyze_video, encode_image_base64
@@ -61,8 +62,51 @@ def read_skill_file(agent: Any, arguments: Dict[str, Any]) -> str:
     return agent.skills.read_skill_file(arguments["skill_name"], arguments["path"])
 
 
+def _snapshot_bytes(tools: Any, path: str):
+    """``(resolved path, current bytes or None)`` taken just before an edit."""
+    try:
+        target = tools._resolve_path(path)
+        return target, (target.read_bytes() if target.exists() else None)
+    except Exception:
+        return None, None
+
+
+def _rollback_if_broken(agent: Any, path: str, target: Any, before: Any) -> Any:
+    """Undo an edit that broke a file which parsed before it.
+
+    The rule (see verify.parse_regression): an edit may leave an already broken
+    file broken, but it may not turn a file that parsed into one that does not.
+    Returns the message for the model, or None when the edit stands.
+    """
+    if target is None or before is None or not getattr(agent, "verify_rollback", True):
+        return None
+    try:
+        after = target.read_bytes()
+        problem = verify.parse_regression(
+            target, before.decode("utf-8", errors="replace"), after.decode("utf-8", errors="replace")
+        )
+        if not problem:
+            return None
+        from core import edit_engine
+
+        edit_engine.atomic_write_bytes(target, before)
+    except OSError:
+        return None
+    tools = agent.tools
+    tools.reads.record(target)
+    entries = tools.changes.entries
+    if entries and entries[-1].path == path:
+        entries[-1].undone = True
+    tools.changes.record("rollback", path, problem.splitlines()[0])
+    return (
+        f"Edit rolled back: {path} parsed before your edit and does not after it "
+        f"({problem}). The file is unchanged. Fix the new text and try again."
+    )
+
+
 def write_file(agent: Any, arguments: Dict[str, Any]) -> str:
     tools = agent.tools
+    target, before = _snapshot_bytes(tools, arguments["path"])
     try:
         tools.write_file(
             arguments["path"], arguments["content"],
@@ -70,6 +114,9 @@ def write_file(agent: Any, arguments: Dict[str, Any]) -> str:
         )
     except EditRefused as refusal:
         return str(refusal)
+    rolled = _rollback_if_broken(agent, arguments["path"], target, before)
+    if rolled:
+        return rolled
     return f"Successfully wrote file: {arguments['path']}"
 
 
@@ -81,6 +128,7 @@ _TIER_NOTES = {
 
 def apply_patch(agent: Any, arguments: Dict[str, Any]) -> str:
     tools = agent.tools
+    target, before = _snapshot_bytes(tools, arguments["path"])
     try:
         result = tools.edit_file(
             arguments["path"],
@@ -93,6 +141,9 @@ def apply_patch(agent: Any, arguments: Dict[str, Any]) -> str:
         return str(refusal)
     if not result.ok:
         return result.message
+    rolled = _rollback_if_broken(agent, arguments["path"], target, before)
+    if rolled:
+        return rolled
     note = _TIER_NOTES.get(result.tier, "")
     count = f" ({result.count} replacements)" if result.count > 1 else ""
     return f"Successfully patched file: {arguments['path']}{count}{note}"
@@ -265,10 +316,54 @@ def git_diff(agent: Any, arguments: Dict[str, Any]) -> str:
     )
 
 
+def lsp_check(agent: Any, paths: Any = None) -> str:
+    """Language-server diagnostics for ``paths`` (default: files changed this session)."""
+    from pathlib import Path
+
+    from core import lsp
+
+    tools = agent.tools
+    root = Path(tools.project_root)
+    if isinstance(paths, str):
+        paths = [paths]
+    targets = []
+    if paths:
+        for raw in paths:
+            try:
+                targets.append(tools._resolve_path(str(raw)))
+            except Exception as exc:
+                return f"Cannot check {raw}: {exc}"
+    else:
+        seen = set()
+        for entry in tools.changes.entries:
+            if entry.action in ("delete_file", "mkdir", "rollback") or entry.path in seen:
+                continue
+            seen.add(entry.path)
+            try:
+                targets.append(tools._resolve_path(entry.path))
+            except Exception:
+                continue
+    targets = [t for t in targets if t.is_file()]
+    if not targets:
+        return "No files to check."
+    return lsp.diagnostics_for(root, targets, timeout=float(getattr(agent, "lsp_timeout", 20.0)))
+
+
+def get_diagnostics(agent: Any, arguments: Dict[str, Any]) -> str:
+    return lsp_check(agent, arguments.get("paths"))
+
+
 def git_commit(agent: Any, arguments: Dict[str, Any]) -> str:
-    return agent.tools.git_commit(
+    result = agent.tools.git_commit(
         arguments["message"], add_all=bool(arguments.get("add_all", True))
     )
+    # A commit is a milestone: with lsp_diagnostics on, report what the language
+    # server thinks of the files changed this session.
+    if str(getattr(agent, "lsp_diagnostics", "off")).lower() == "on":
+        report = lsp_check(agent)
+        if report not in ("No diagnostics.", "No files to check.") and not report.startswith("No language server"):
+            result = f"{result}\n\n[Language server diagnostics]\n{report}"
+    return result
 
 
 def validate_syntax(agent: Any, arguments: Dict[str, Any]) -> str:
@@ -432,6 +527,7 @@ HANDLERS = {
     "list_tasks": list_tasks,
     # -- agents --------------------------------------------------------
     "spawn_agent": spawn_agent,
+    "get_diagnostics": get_diagnostics,
     "search_tools": search_tools,
     "load_tools": load_tools,
     "read_skill": read_skill,

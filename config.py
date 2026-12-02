@@ -74,6 +74,13 @@ class Config:
     env_passthrough: list[str] = field(default_factory=list)
     #: Web panel bind address. Loopback by default; 0.0.0.0 exposes the panel.
     web_host: str = "127.0.0.1"
+    #: Verification (verify.py): roll back edits that break a parseable file.
+    verify_rollback: bool = True
+    #: Language-server diagnostics (core/lsp.py): off | on (also at git_commit).
+    lsp_diagnostics: str = "off"
+    lsp_timeout: float = 20.0
+    #: tree-sitter parsing/outlines when tree-sitter-language-pack is installed: auto | off.
+    verify_treesitter: str = "auto"
     #: Tool discovery: auto | on | off (core/tool_search.py).
     tool_discovery: str = "auto"
     tool_discovery_threshold: int = 12
@@ -415,6 +422,22 @@ def load_config(
         or "127.0.0.1"
     )
 
+    verify_rollback = _get_bool(yaml_cfg, "verify_rollback", "AI_AGENT_VERIFY_ROLLBACK", True)
+    lsp_diagnostics = str(
+        os.environ.get("AI_AGENT_LSP_DIAGNOSTICS") or yaml_cfg.get("lsp_diagnostics") or "off"
+    ).strip().lower()
+    if lsp_diagnostics not in ("on", "off"):
+        lsp_diagnostics = "off"
+    try:
+        lsp_timeout = float(yaml_cfg.get("lsp_timeout", 20))
+    except (TypeError, ValueError):
+        lsp_timeout = 20.0
+    verify_treesitter = str(
+        os.environ.get("AI_AGENT_VERIFY_TREESITTER") or yaml_cfg.get("verify_treesitter") or "auto"
+    ).strip().lower()
+    import verify as _verify
+
+    _verify.set_treesitter_mode(verify_treesitter)
     tool_discovery = str(
         os.environ.get("AI_AGENT_TOOL_DISCOVERY") or yaml_cfg.get("tool_discovery") or "auto"
     ).strip().lower()
@@ -455,6 +478,10 @@ def load_config(
     set_require_read_before_edit(require_read_before_edit)
 
     return Config(
+        verify_rollback=verify_rollback,
+        lsp_diagnostics=lsp_diagnostics,
+        lsp_timeout=lsp_timeout,
+        verify_treesitter=verify_treesitter,
         tool_discovery=tool_discovery,
         tool_discovery_threshold=tool_discovery_threshold,
         skill_budget_tokens=skill_budget_tokens,
