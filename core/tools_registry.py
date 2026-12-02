@@ -74,6 +74,10 @@ TOOL_META: Dict[str, Dict[str, Any]] = {
     "validate_syntax": dict(READ, search_hint="syntax-check a source file"),
     # -- execution ------------------------------------------------------
     "run_command": dict(DESTRUCTIVE, search_hint="run a shell command"),
+    # Reading a job's buffered output touches nothing; stopping one only ends
+    # a process the agent itself started.
+    "command_output": dict(READ_STATEFUL, search_hint="read a background command's output"),
+    "kill_command": dict(QUIET_WRITE, search_hint="stop a background command"),
     # -- media / data ---------------------------------------------------
     "analyze_media": dict(READ_STATEFUL, search_hint="describe an image or audio file"),
     "describe_image": dict(READ_STATEFUL, search_hint="vision description of an image"),
@@ -107,7 +111,8 @@ TOOL_META: Dict[str, Dict[str, Any]] = {
     # -- agentic techniques ---------------------------------------------
     # `think` is not read-only: react can dispatch any tool, including writers.
     "think": dict(WRITE, search_hint="explicit reasoning or search strategy"),
-    "run_python": dict(WRITE, search_hint="execute Python in a persistent REPL"),
+    # Arbitrary code, like run_command: asks every time, in every mode.
+    "run_python": dict(DESTRUCTIVE, search_hint="execute Python in a persistent REPL"),
     "web_research": dict(READ_STATEFUL, search_hint="search then extract ranked passages"),
     "recall": dict(READ, search_hint="search long-term memory by relevance"),
     "run_sop": dict(WRITE, search_hint="run an ordered procedure with validation"),

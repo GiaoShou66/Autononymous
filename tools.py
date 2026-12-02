@@ -10,6 +10,8 @@ from urllib.parse import urlparse
 import shutil
 import requests
 
+from core.background import BackgroundJobs
+
 
 DEFAULT_IGNORED_DIRS = {
     ".git",
@@ -116,6 +118,8 @@ class ProjectTools:
     # a name, the fallback must be the safe one.
     restrict_to_project: bool = True
     changes: ChangeTracker = field(default_factory=ChangeTracker)
+    #: Shell jobs: foreground waits, background (run_in_background / Ctrl+B).
+    jobs: BackgroundJobs = field(default_factory=BackgroundJobs, repr=False)
 
     def __post_init__(self) -> None:
         if isinstance(self.project_root, str):
@@ -463,34 +467,31 @@ class ProjectTools:
                 return f"YAML Parse Error in {target.name}: {e}"
         return f"OK: {target.name} format checked."
 
-    def run_command(self, command: str, timeout: int | None = None) -> str:
+    def run_command(
+        self, command: str, timeout: int | None = None, run_in_background: bool = False
+    ) -> str:
         """
         Run a shell command in the project directory and return stdout/stderr.
+
+        ``run_in_background`` starts it as a job and returns its id at once
+        (read it with :meth:`command_output`). A foreground command can still
+        be moved to the background mid-run with Ctrl+B.
         """
-        import subprocess
-
+        if run_in_background:
+            return self.jobs.start_background(command, self.project_root)
         effective_timeout = timeout or self.command_timeout
-
         try:
-            result = subprocess.run(
-                command,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=effective_timeout,
-                cwd=str(self.project_root),
-            )
-            output = ""
-            if result.stdout:
-                output += result.stdout
-            if result.stderr:
-                output += f"\nSTDERR:\n{result.stderr}"
-            output += f"\nExit code: {result.returncode}"
-            return output.strip()
-        except subprocess.TimeoutExpired:
-            return f"Command timed out after {effective_timeout} seconds."
+            return self.jobs.run_foreground(command, self.project_root, effective_timeout)
         except Exception as e:
             return f"Error running command: {e}"
+
+    def command_output(self, job_id: str | None = None) -> str:
+        """New output of a background job, or the job list when no id is given."""
+        return self.jobs.output(job_id)
+
+    def kill_command(self, job_id: str) -> str:
+        """Stop a background job and everything it started."""
+        return self.jobs.kill(job_id)
 
 
 def fetch_url(url: str, timeout: int = 15) -> str:

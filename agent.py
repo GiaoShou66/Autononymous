@@ -18,11 +18,11 @@ from memory import AgentMemory
 from hooks import HookManager
 from verify import check_file
 from reasoning import reflect, best_of_n
-from retrieval import CodeIndex
 from data_analysis import analyze_dataset
 from core.tool_dispatcher import ToolDispatcher, ToolContext, ToolResult
 from core.tools_registry import build_tool_registry, create_tool_registry
 from core.turn import TurnResult
+from core.streaming_executor import StreamingToolExecutor
 from core.permissions import ToolPermissions, PermissionChecker
 from core import context as ctx
 
@@ -45,10 +45,11 @@ Access to tools:
 4. add_file: Create an empty new file.
 5. create_directory: Create new directories.
 6. list_files: Browse the project file structure.
-7. run_command: Execute shell commands.
-8. fetch_url: Access the internet by fetching HTTP/HTTPS URLs.
-9. search_web: Search the internet for real-time information.
-9b. http_request: Call any REST API with method, headers, params, and JSON/text body.
+7. grep_search: Find symbols, strings, and APIs in the project by text or regex.
+8. run_command: Execute shell commands.
+9. fetch_url: Access the internet by fetching HTTP/HTTPS URLs.
+10. search_web: Search the internet for real-time information.
+11. http_request: Call any REST API with method, headers, params, and JSON/text body.
 
 Asking the user to choose between options:
 When you need the user to pick from a small set of choices rather than type
@@ -493,29 +494,6 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
-            "name": "search_codebase",
-            "description": (
-                "Search this project's own files by meaning, not just grep text. "
-                "Ranks directories first, then files within them, and returns each "
-                "hit with a one-line summary (docstring, headings, or top-level "
-                "symbols with line numbers). Use this to find where something is "
-                "implemented when you don't know the exact file or symbol name."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "What you're looking for, in plain words.",
-                    },
-                },
-                "required": ["query"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "fetch_url",
             "description": (
                 "Fetch a webpage or internet resource over HTTP/HTTPS and return "
@@ -582,7 +560,11 @@ TOOL_SCHEMAS = [
             "description": (
                 "Run a shell command in the project directory and return stdout "
                 "and stderr. Use this to test code, run scripts, install packages, "
-                "or debug errors."
+                "or debug errors. Set run_in_background=true for commands you do "
+                "not need to wait on or that never exit by themselves (dev servers, "
+                "file watchers, long builds or test suites you will check later): "
+                "it returns a job id at once, and you read the output with "
+                "command_output. Leave it false when you need the result now."
             ),
             "parameters": {
                 "type": "object",
@@ -590,9 +572,54 @@ TOOL_SCHEMAS = [
                     "command": {
                         "type": "string",
                         "description": "The shell command to execute.",
-                    }
+                    },
+                    "run_in_background": {
+                        "type": "boolean",
+                        "description": (
+                            "Start the command as a background job and return its "
+                            "job id immediately instead of waiting for it to finish."
+                        ),
+                    },
+                    "timeout": {
+                        "type": "integer",
+                        "description": "Foreground timeout in seconds (default from config).",
+                    },
                 },
                 "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "command_output",
+            "description": (
+                "Read new output from a background job started with "
+                "run_command(run_in_background=true) or moved to the background "
+                "by the user with Ctrl+B. Returns only output produced since the "
+                "last read, plus the job's status (running / exited N / killed). "
+                "Omit job_id to list all background jobs."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string", "description": "Job id such as bg1."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "kill_command",
+            "description": "Stop a running background job (and every process it started).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string", "description": "Job id such as bg1."},
+                },
+                "required": ["job_id"],
             },
         },
     },
@@ -713,7 +740,12 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "grep_search",
-            "description": "Search for text or regex patterns across all files in the project. Returns matching files, line numbers, and snippets.",
+            "description": (
+                "Search the project for text or regex. Returns matching files, "
+                "line numbers, and snippets. Use this to find where symbols, "
+                "strings, or APIs are defined or used — prefer concrete tokens "
+                "(function names, class names, error text) over vague phrases."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1265,20 +1297,14 @@ class Agent:
     # Filled by ask_with_reflection() / ask_best_of_n() for the UI to show.
     last_critiques: List[str] = field(default_factory=list)
     last_candidates: List[str] = field(default_factory=list)
-    # Context alignment: before each model call, inject a short block of the
-    # project files most relevant to the latest user message, so replies
-    # stay grounded in what the code actually does instead of drifting on
-    # long conversations. Built from the same hierarchical index
-    # search_codebase uses. 0 disables.
-    context_alignment: bool = True
-    context_alignment_files: int = 4
-    _code_index: Optional[Any] = field(default=None, repr=False)
     # Rough token accounting (estimated as chars/4; no tokenizer shipped).
     total_tokens_in: int = 0
     total_tokens_out: int = 0
     # Internal recursion guard for spawned subagents.
     depth: int = 0
     _approval_cb: Optional[Callable[[str, str], bool]] = field(default=None, repr=False)
+    # systemMessage text hooks asked to show the user; the UI drains this.
+    _hook_notices: List[str] = field(default_factory=list, repr=False)
     # Set per-ask() call; renders the ask_user_question tool as an interactive
     # picker. None (e.g. inside a subagent) makes the tool a graceful no-op.
     _ask_question_cb: Optional[Callable[[List[Dict[str, Any]]], str]] = field(default=None, repr=False)
@@ -1529,6 +1555,12 @@ class Agent:
         if len(rest) <= keep_recent:
             return "History is already small; nothing to compact."
 
+        pre_compact = self._fire_hook(
+            "PreCompact", {"message_count": len(rest), "keep_recent": keep_recent}
+        )
+        if pre_compact is not None and pre_compact.blocked:
+            return f"Compaction blocked by PreCompact hook: {pre_compact.message}"
+
         recent_start = self._safe_tail_start(rest, len(rest) - keep_recent)
         old = rest[:recent_start]
         recent = rest[recent_start:]
@@ -1544,6 +1576,7 @@ class Agent:
         # results can be cleared without cost on the next request.
         self._last_model_call_at = 0.0
         self._read_state.clear()
+        self._fire_hook("PostCompact", {"compacted_messages": len(old)})
         return f"Compacted {len(old)} older messages into persistent memory."
 
     def _reactive_compact(self) -> bool:
@@ -1730,7 +1763,11 @@ class Agent:
             hooks=self.hooks,
         )
         child.depth = self.depth + 1
+        start = self._fire_hook("SubagentStart", {"task": task[:2000], "depth": child.depth})
+        if start is not None and start.blocked:
+            return f"Subagent blocked by SubagentStart hook: {start.message}"
         result = child.ask(task)
+        self._fire_hook("SubagentStop", {"task": task[:2000], "result": str(result)[:4000]})
         return result
 
     # Goal-driven loop (Claude Code-style Loops: run until the goal is done)
@@ -1786,7 +1823,8 @@ class Agent:
         """Build a human-readable preview of a state-changing tool call."""
         path = arguments.get("path", "?")
         if name == "run_command":
-            return f"run: {arguments.get('command', '?')}"
+            where = " (background)" if arguments.get("run_in_background") else ""
+            return f"run{where}: {arguments.get('command', '?')}"
         if name == "apply_patch":
             old = (arguments.get("old_snippet") or "")[:300]
             new = (arguments.get("new_snippet") or "")[:300]
@@ -1962,35 +2000,6 @@ class Agent:
             self._working_memory = WorkingMemory(capacity=24)
         self._working_memory.put("goal", text[:2000], importance=1.0, pinned=True)
 
-    def _get_code_index(self) -> CodeIndex:
-        if self._code_index is None:
-            self._code_index = CodeIndex(self.tools.project_root)
-        return self._code_index
-
-    def _build_context_alignment_block(self) -> str:
-        """Grounding block: the project files most relevant to the latest
-        user message, inserted fresh into each outbound request (never into
-        persisted history) so long tool-calling turns stay anchored to real
-        code instead of drifting on stale earlier context."""
-        if not self.context_alignment or self.context_alignment_files <= 0:
-            return ""
-        last_user = next(
-            (m.get("content") for m in reversed(self.history) if m.get("role") == "user"),
-            None,
-        )
-        if not last_user or not isinstance(last_user, str):
-            return ""
-        try:
-            hits = self._get_code_index().search(last_user, top_files=self.context_alignment_files)
-        except Exception:
-            return ""
-        if not hits:
-            return ""
-        return (
-            "Relevant project context for the latest message (grounding only; "
-            "verify with real tools before relying on it):\n" + CodeIndex.render(hits)
-        )
-
     def _messages_for_model(self, selected_skills: List[Skill]) -> List[Message]:
         messages = [dict(message) for message in self.history]
         if not messages:
@@ -1999,18 +2008,6 @@ class Agent:
             "role": "system",
             "content": self._build_system_prompt(selected_skills),
         }
-        context_block = self._build_context_alignment_block()
-        if context_block:
-            # Appended at the end, not inserted after the system message:
-            # it needs to sit next to the latest user message it's actually
-            # about, right before the model generates, not buried at the
-            # start of a long conversation. role="user", not "system" - a
-            # second system message mid-conversation is rejected or
-            # reordered by some providers (the same message-shape
-            # strictness behind the orphaned-tool-call fix earlier this
-            # session); a plain user-role aside is accepted everywhere and
-            # is how retrieval context is normally injected.
-            messages.append({"role": "user", "content": context_block})
         return self._apply_context_techniques(messages)
 
     def _results_dir(self) -> Path:
@@ -2151,7 +2148,23 @@ class Agent:
                 tool_name=name,
             )
             if pre.blocked:
+                self._fire_hook(
+                    "PermissionDenied",
+                    {"tool_name": name, "tool_input": arguments, "reason": pre.message},
+                    tool_name=name,
+                )
                 return f"Blocked by PreToolUse hook: {pre.message}"
+            # A hook may rewrite the arguments (JSON output: updatedInput).
+            # Everything after this point, including the approval prompt and
+            # the permission checks, sees the rewritten call. A hook "allow"
+            # does not skip approval: a hook can tighten policy, not loosen it.
+            if pre.updated_input is not None:
+                arguments = pre.updated_input
+            pre_context = pre.context
+            if pre.system_message:
+                self._hook_notices.append(pre.system_message)
+        else:
+            pre_context = ""
 
         # NOTE: the project-wide PermissionChecker deliberately does NOT run here.
         # It used to, and then ran again inside _execute_tool_inner via the
@@ -2177,6 +2190,16 @@ class Agent:
         else:
             result = f"Error: {result_obj.error}"
 
+        # Most tool handlers report a failure as text ("Error: File not found")
+        # rather than raising, so the dispatcher records them as successes.
+        # Judge by the result as well, or this event would almost never fire.
+        if not result_obj.success or str(result).startswith("Error"):
+            self._fire_hook(
+                "PostToolUseFailure",
+                {"tool_name": name, "tool_input": arguments, "error": str(result)[:4000]},
+                tool_name=name,
+            )
+
         result = self._append_compile_check(name, arguments, result)
 
         # PostToolUse hooks see the result; exit code 2 sends feedback to the model.
@@ -2188,7 +2211,30 @@ class Agent:
             )
             if post.blocked:
                 result = f"{result}\n\n[PostToolUse hook feedback] {post.message}"
+            elif post.context:
+                result = f"{result}\n\n[PostToolUse hook context] {post.context}"
+            if post.system_message:
+                self._hook_notices.append(post.system_message)
+        if pre_context:
+            result = f"{result}\n\n[PreToolUse hook context] {pre_context}"
         return self._spill_large_result(name, result)
+
+    def _fire_hook(self, event: str, payload: dict, tool_name: str = "") -> Any:
+        """Run a notification-style hook. Never raises; returns the outcome or None.
+
+        For events whose output cannot change what happens next (SessionStart,
+        PreCompact, SubagentStop, ...). A hook that crashes or times out is a
+        warning at worst, never a reason to fail the turn.
+        """
+        if not (self.hooks and self.hooks.has(event)):
+            return None
+        try:
+            outcome = self.hooks.run(event, payload, tool_name=tool_name)
+        except Exception:
+            return None
+        if outcome.system_message:
+            self._hook_notices.append(outcome.system_message)
+        return outcome
 
     #: Largest file whose text is remembered for the unchanged-re-read check.
     _READ_CACHE_MAX_CHARS = 200_000
@@ -2296,12 +2342,39 @@ class Agent:
         except Exception:
             return False
 
+    def _can_start_while_streaming(self, name: str, arguments: dict) -> bool:
+        """Whether a call may start before the model has finished its reply.
+
+        Deliberately narrower than ``_is_concurrency_safe``. A call started
+        from the stream thread runs with nobody to answer a prompt and before
+        the reply is known to be complete, so it must be a registered,
+        read-only, concurrency-safe tool that can never ask for approval.
+        Anything else waits for the normal batch, which keeps order and the
+        approval flow exactly as they were.
+        """
+        if self.tool_registry is None or not self._is_concurrency_safe(name, arguments):
+            return False
+        tool = self.tool_registry.get(name)
+        if tool is None or not tool.is_read_only:
+            return False
+        if tool.approval == "always":
+            return False
+        if tool.approval == "mutating" and self.require_approval:
+            return False
+        return True
+
     def _execute_tool_batch(
         self,
         calls: List[tuple],
         on_tool_call: Optional[Callable[[str, dict, str], None]] = None,
+        prefetched: Optional[Dict[int, Any]] = None,
     ) -> List[str]:
         """Execute one model turn's tool calls, overlapping the safe ones.
+
+        ``prefetched`` maps a call's position to a future for work the
+        streaming executor already started. Those calls were safe reads, so
+        they flow through the same grouping; running one just waits for the
+        future instead of starting the tool again.
 
         Returns the results in the order the model asked for them, so the
         caller can pair each one with its ``tool_call_id`` unchanged.
@@ -2330,6 +2403,9 @@ class Agent:
         def run_one(index: int) -> tuple:
             name, arguments = calls[index]
             try:
+                early = (prefetched or {}).get(index)
+                if early is not None:
+                    return index, early.result()
                 return index, self._execute_tool(name, arguments)
             except Exception as exc:
                 # One misbehaving tool must not take the batch down with it.
@@ -2825,6 +2901,7 @@ class Agent:
         available_tools: List[Dict[str, Any]],
         on_token: Optional[Callable[[str], None]],
         on_retry: Optional[Callable[[int, str], None]] = None,
+        on_tool_call_ready: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Any:
         """Call the model, retrying transient failures.
 
@@ -2845,7 +2922,10 @@ class Agent:
         while True:
             if on_token and hasattr(self.model, "chat_stream"):
                 response = self.model.chat_stream(
-                    outbound, tools=available_tools, on_delta=on_token
+                    outbound,
+                    tools=available_tools,
+                    on_delta=on_token,
+                    on_tool_call_ready=on_tool_call_ready,
                 )
             else:
                 response = self.model.chat(outbound, tools=available_tools)
@@ -2938,6 +3018,13 @@ class Agent:
             if gate.context:
                 user_content = f"{user_content}\n\n[Hook context]\n{gate.context}"
 
+        # Claude Code tells the model when a background shell finishes; the
+        # notice rides on the next user message.
+        jobs = getattr(self.tools, "jobs", None)
+        notices = jobs.pop_finished_notices() if jobs is not None else []
+        if notices:
+            user_content = "[Background jobs]\n" + "\n".join(notices) + "\n\n" + user_content
+
         self._maybe_compact()
         # A cold cache makes clearing old tool results free; do it before the
         # new user message is added so the cleared prefix stays stable.
@@ -2957,14 +3044,42 @@ class Agent:
                     self._estimate_tokens(str(m.get("content") or "")) for m in outbound
                 )
                 available_tools = self._tool_schemas()
-                response_msg, retries_used, last_error = self._chat_with_retry(
-                    outbound,
-                    available_tools,
-                    on_token,
-                    on_retry=lambda n, err: state.record(
-                        CONTINUE_API_RETRY, f"attempt {n}: {err[:160]}"
-                    ),
+                # Only a streaming call can announce tool calls early.
+                early = (
+                    StreamingToolExecutor(
+                        run_tool=self._execute_tool,
+                        can_start=self._can_start_while_streaming,
+                        max_workers=self._MAX_PARALLEL_TOOLS,
+                    )
+                    if on_token and hasattr(self.model, "chat_stream")
+                    else None
                 )
+                try:
+                    response_msg, retries_used, last_error = self._chat_with_retry(
+                        outbound,
+                        available_tools,
+                        on_token,
+                        on_retry=lambda n, err: state.record(
+                            CONTINUE_API_RETRY, f"attempt {n}: {err[:160]}"
+                        ),
+                        on_tool_call_ready=early.on_tool_call_ready if early else None,
+                    )
+                except BaseException:
+                    if early:
+                        early.close()
+                    raise
+                # Settle the early work now, whatever this reply turns out to
+                # be. Claimed calls keep running; anything the final reply does
+                # not contain is cancelled; and no pool outlives the call.
+                prefetched = None
+                if early:
+                    reply_calls = (
+                        response_msg.get("tool_calls")
+                        if isinstance(response_msg, dict)
+                        else None
+                    )
+                    prefetched = early.claim(reply_calls or [])
+                    early.close()
                 self._last_model_call_at = time.time()
                 # The finish reason is a private key the backend attached for
                 # this loop. It must be removed before the message can be stored
@@ -3116,7 +3231,7 @@ class Agent:
                         (func.get("name", "unknown"), parse_tool_arguments(func.get("arguments", {})))
                     )
 
-                results = self._execute_tool_batch(parsed, on_tool_call)
+                results = self._execute_tool_batch(parsed, on_tool_call, prefetched)
 
                 # Feed the tool results back to the model
                 for tc, result in zip(tool_calls, results):

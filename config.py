@@ -31,6 +31,9 @@ DEFAULT_LOOP_INTERVAL_SECONDS = 0.0
 DEFAULT_REASONING_ENABLED = True
 DEFAULT_ROUTING_MODE = "single"
 DEFAULT_CONFIG_FILE = "config.yaml"
+#: "default" = ask before edits, "accept-edits", "plan" (Claude Code modes).
+PERMISSION_MODES = ("default", "accept-edits", "plan")
+DEFAULT_PERMISSION_MODE = "accept-edits"
 DEFAULT_SKILLS_ROOT = Path(__file__).parent.resolve() / "skills"
 
 
@@ -64,6 +67,13 @@ class Config:
     lmarena_api_key: str = ""
     custom_model_url: str = ""
     custom_model_key: str = ""
+    # Settable from /config (Claude Code style settings panel).
+    permission_mode: str = DEFAULT_PERMISSION_MODE
+    auto_use_skills: bool = True
+    typing_animation: bool = True
+    typing_cps: int = 120
+    #: The config.yaml this Config came from; /config writes back to it.
+    config_path: Optional[Path] = None
 
 
 def _load_from_yaml(path: Path) -> dict:
@@ -132,6 +142,17 @@ def _load_dotenv_local(project_dir: Path) -> None:
         pass
 
 
+def resolve_config_path() -> Path:
+    """config.yaml in the working directory, else next to config.py."""
+    config_path = Path(DEFAULT_CONFIG_FILE)
+    if not config_path.is_file():
+        # Fallback to the directory where config.py is located
+        fallback_path = Path(__file__).parent.resolve() / DEFAULT_CONFIG_FILE
+        if fallback_path.is_file():
+            config_path = fallback_path
+    return config_path.resolve()
+
+
 def load_config(
     config_path: Optional[Path] = None,
     project_root: Optional[Path] = None,
@@ -145,12 +166,7 @@ def load_config(
     - Built-in defaults
     """
     if config_path is None:
-        config_path = Path(DEFAULT_CONFIG_FILE)
-        if not config_path.is_file():
-            # Fallback to the directory where config.py is located
-            fallback_path = Path(__file__).parent.resolve() / DEFAULT_CONFIG_FILE
-            if fallback_path.is_file():
-                config_path = fallback_path
+        config_path = resolve_config_path()
 
     _load_dotenv_local(config_path.parent if config_path.is_file() else Path(__file__).parent.resolve())
 
@@ -346,7 +362,20 @@ def load_config(
     if custom_model_key:
         os.environ["CUSTOM_MODEL_KEY"] = custom_model_key
 
+    permission_mode = (
+        os.environ.get("AI_AGENT_PERMISSION_MODE", "").strip().lower()
+        or str(yaml_cfg.get("permission_mode") or "").strip().lower()
+        or DEFAULT_PERMISSION_MODE
+    )
+    if permission_mode not in PERMISSION_MODES:
+        permission_mode = DEFAULT_PERMISSION_MODE
+
     return Config(
+        permission_mode=permission_mode,
+        auto_use_skills=_get_bool(yaml_cfg, "auto_use_skills", "AI_AGENT_AUTO_SKILLS", True),
+        typing_animation=_get_bool(yaml_cfg, "typing_animation", "AI_AGENT_TYPING", True),
+        typing_cps=_get_int(yaml_cfg, "typing_cps", "AI_AGENT_TYPING_CPS", 120),
+        config_path=config_path.resolve(),
         model_name=model_name,
         mode=mode,
         max_context_turns=max_turns,
