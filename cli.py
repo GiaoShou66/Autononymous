@@ -310,7 +310,8 @@ HELP_COMMANDS = [
     ("/todo", "Show the agent's task list (also /tasks)"),
     ("/tokens", "Show estimated token usage this session (also /cost)"),
     ("/typing on|off [cps]", "Toggle the typewriter animation / set speed"),
-    ("/undo [file]", "Revert last file modification from .bak"),
+    ("/undo [file]", "Revert last file modification (checkpoint)"),
+    ("/rewind [N] [--files|--conversation]", "Restore files and conversation to before message N (Esc Esc)"),
     ("/upload <path> [question]", "Upload a file (text/image/audio/video) into the chat"),
     ("/use <skill>", "Keep a skill loaded for future requests"),
     ("/video(s) <path> [prompt]", "Analyze video (extract key frames + audio transcript)"),
@@ -1227,7 +1228,7 @@ SLASH_COMMANDS = [
     "/mode", "/model", "/models", "/modes", "/new", "/outline", "/paste", "/patch", "/plan",
     "/read", "/reasoning", "/refine", "/reflect", "/remember", "/rename", "/resume", "/review",
     "/routing", "/save", "/search", "/sessions", "/skills", "/status", "/stream", "/syntax",
-    "/task", "/tasks", "/test", "/todo", "/tokens", "/typing", "/undo", "/upload", "/use",
+    "/task", "/tasks", "/test", "/todo", "/tokens", "/typing", "/undo", "/rewind", "/upload", "/use",
     "/video", "/videos", "/write",
 ]
 
@@ -1310,7 +1311,8 @@ SLASH_COMMAND_HELP = {
     "/todo": "Show the agent's task list",
     "/tokens": "Show estimated token usage this session",
     "/typing": "Toggle the typewriter animation / set speed",
-    "/undo": "Revert last file modification from .bak",
+    "/undo": "Revert last file modification (checkpoint)",
+    "/rewind": "Restore files and conversation to before message N",
     "/upload": "Upload a file into the chat",
     "/use": "Keep a skill loaded for future requests",
     "/video": "Analyze a video (key frames + audio transcript)",
@@ -1977,6 +1979,41 @@ def main(
         console.print(table)
         console.print("[dim]/config <key> <value> to change one. /config alone opens the panel.[/dim]")
 
+    def _rewind_turns() -> list:
+        """(history index, text, changed-files flag) for each earlier user message."""
+        return [
+            (i, _message_text(m), bool(agent.checkpoint_for_cut(i)))
+            for i, m in enumerate(agent.history)
+            if i > 0
+            and m.get("role") == "user"
+            and not _message_text(m).startswith("[SessionStart hook context]")
+        ][-15:]
+
+    def _do_rewind(cut: int, files: bool = True, conversation: bool = True) -> None:
+        try:
+            result = agent.rewind_to(cut, restore_files=files, restore_conversation=conversation)
+        except ValueError as exc:
+            console.print(f"[yellow]{exc}[/yellow]")
+            return
+        if conversation:
+            save_active_session()
+        parts = []
+        if conversation:
+            parts.append(f"{result.removed_messages} message(s) removed")
+        if files:
+            parts.append(f"{len(result.restored_files)} file(s) restored")
+        console.print(f"[green]Rewound[/green]: {', '.join(parts)}.")
+        if result.restored_files:
+            for name in result.restored_files[:10]:
+                console.print(f"  [dim]{escape(name)}[/dim]")
+            if len(result.restored_files) > 10:
+                console.print(f"  [dim]... and {len(result.restored_files) - 10} more[/dim]")
+        if result.note:
+            console.print(f"[yellow]{escape(result.note)}[/yellow]")
+        if conversation:
+            console.print("Edit and resend the prompt below.")
+            keys.queue_default(_strip_file_mentions(result.prompt))
+
     def handle_key_action(action: KeyAction) -> Optional[str]:
         """Run a prompt-ending shortcut. Returns a line to dispatch, or None."""
         if action.name == "exit":
@@ -2013,11 +2050,7 @@ def main(
             if index is None:
                 return None
             cut, text = turns[index]
-            dropped = len(agent.history) - cut
-            agent.history = agent.history[:cut]
-            save_active_session()
-            console.print(f"[green]Rewound[/green] {dropped} message(s). Edit and resend the prompt below.")
-            keys.queue_default(_strip_file_mentions(text))
+            _do_rewind(cut)
             return None
         return None
 
@@ -2415,6 +2448,28 @@ def main(
             console.rule(f"git {subcmd}")
             console.print(output)
             console.rule()
+            continue
+
+        if stripped == "/rewind" or stripped.startswith("/rewind "):
+            args = stripped.split()[1:]
+            files = "--conversation" not in args
+            conversation = "--files" not in args
+            number = next((a for a in args if a.isdigit()), None)
+            turns = _rewind_turns()
+            if not turns:
+                console.print("[dim]Nothing to rewind to yet.[/dim]")
+                continue
+            if number is None:
+                for n, (_, text, changed) in enumerate(turns, 1):
+                    mark = "files" if changed else "chat "
+                    console.print(f"  {n:>2}. [dim]{mark}[/dim] {escape(' '.join(_strip_file_mentions(text).split())[:90])}")
+                console.print("[dim]/rewind N [--files|--conversation] — go back to before message N[/dim]")
+                continue
+            n = int(number)
+            if not 1 <= n <= len(turns):
+                console.print(f"[yellow]Pick a number from 1 to {len(turns)}.[/yellow]")
+                continue
+            _do_rewind(turns[n - 1][0], files, conversation)
             continue
 
         if stripped == "/undo" or stripped.startswith("/undo "):

@@ -12,6 +12,7 @@ import requests
 
 from core import edit_engine
 from core.background import BackgroundJobs
+from core.checkpoints import CheckpointStore, checkpoint_settings
 from core.edit_engine import EditRefused, EditResult, ReadTracker
 
 
@@ -43,6 +44,10 @@ class ChangeEntry:
     pre_text: str = ""
     post_text: str = ""
     old_start_line: int = 1
+    #: Shadow-git snapshot taken just before the batch that made this change.
+    checkpoint: str = ""
+    #: True once undo_change has reverted it.
+    undone: bool = False
 
     def summary(self) -> str:
         t = time.strftime("%H:%M:%S", time.localtime(self.timestamp))
@@ -54,6 +59,8 @@ class ChangeEntry:
 class ChangeTracker:
     """Records all file changes made during a session."""
     entries: List[ChangeEntry] = field(default_factory=list)
+    #: Set by the agent loop around a batch of tool calls (core/checkpoints.py).
+    current_checkpoint: str = ""
 
     def record(
         self,
@@ -76,6 +83,7 @@ class ChangeTracker:
             pre_text=pre_text,
             post_text=post_text,
             old_start_line=old_start_line,
+            checkpoint=self.current_checkpoint,
         )
         self.entries.append(entry)
         return entry
@@ -122,11 +130,23 @@ class ProjectTools:
     changes: ChangeTracker = field(default_factory=ChangeTracker)
     #: Shell jobs: foreground waits, background (run_in_background / Ctrl+B).
     jobs: BackgroundJobs = field(default_factory=BackgroundJobs, repr=False)
+    _checkpoint_store: Optional[CheckpointStore] = field(default=None, repr=False)
     #: Files read this session, so edits can be refused when the model never
     #: looked at the file or it changed since.
     reads: ReadTracker = field(default_factory=ReadTracker, repr=False)
     #: None follows config.yaml `require_read_before_edit` (default on).
     require_read_before_edit: Optional[bool] = None
+
+    @property
+    def checkpoints(self) -> CheckpointStore:
+        """Shadow-git snapshots of this project (created on first use)."""
+        if self._checkpoint_store is None:
+            self._checkpoint_store = CheckpointStore(
+                self.project_root,
+                enabled=checkpoint_settings.enabled,
+                timeout=checkpoint_settings.timeout,
+            )
+        return self._checkpoint_store
 
     @property
     def read_guard(self) -> bool:
@@ -188,6 +208,9 @@ class ProjectTools:
     ) -> None:
         """Write ``content`` to ``path``, keeping an existing file's line endings and BOM.
 
+        ``backup`` is accepted for old callers and ignored: undo comes from
+        shadow-git checkpoints (core/checkpoints.py), not .bak files.
+
         ``enforce_read`` (set by the model-facing tool) refuses to overwrite an
         existing file that was not read, or changed, since.
         """
@@ -203,11 +226,9 @@ class ProjectTools:
         if not is_new:
             previous = target.read_bytes().decode("utf-8", errors="replace")
             out = edit_engine.adapt_eol(content, edit_engine.detect_eol(previous))
-            if previous.startswith("﻿") and not out.startswith("﻿"):
-                out = "﻿" + out
+            if previous.startswith("\ufeff") and not out.startswith("\ufeff"):
+                out = "\ufeff" + out
             old_text = previous.replace("\r\n", "\n")
-            if backup:
-                shutil.copy2(target, target.with_suffix(target.suffix + ".bak"))
         edit_engine.atomic_write_bytes(target, out.encode("utf-8"))
         self.reads.record(target)
         action = "create" if is_new else "write"
@@ -249,8 +270,6 @@ class ProjectTools:
         )
         if not result.ok:
             return result
-        if backup:
-            shutil.copy2(target, target.with_suffix(target.suffix + ".bak"))
         edit_engine.atomic_write_bytes(target, result.text.encode("utf-8"))
         self.reads.record(target)
         old_lines = len(old_snippet.splitlines())
@@ -316,9 +335,6 @@ class ProjectTools:
         text = target.read_text(encoding="utf-8")
         if snippet not in text:
             return False
-        if backup:
-            backup_path = target.with_suffix(target.suffix + ".bak")
-            shutil.copy2(target, backup_path)
         start_char = text.find(snippet)
         old_start_line = text[:start_char].count('\n') + 1 if start_char != -1 else 1
         updated = text.replace(snippet, "", 1)
@@ -454,31 +470,53 @@ class ProjectTools:
             return f"Outline of {target.name}:\n" + "\n".join(found[:50])
         return f"File {target.name}: {len(content.splitlines())} lines."
 
+    UNDOABLE_ACTIONS = ("create", "write", "patch", "delete_code", "delete_file")
+
     def undo_last_change(self, path: str | None = None) -> str:
+        """Revert the most recent change (to ``path`` if given), then the one before.
+
+        Each call undoes one more change. The file goes back to the shadow-git
+        snapshot taken just before the batch that changed it; a file the change
+        created is removed. With checkpoints unavailable it falls back to the
+        text the change tracker kept.
         """
-        Revert the most recent file change using its .bak backup.
-        """
-        if path:
-            target = self._resolve_path(path)
-            bak = target.with_suffix(target.suffix + ".bak")
-            if not bak.exists():
-                return f"No backup file (.bak) found for {path}."
-            shutil.copy2(bak, target)
-            bak.unlink()
-            self.changes.record("undo", path, "Restored from backup")
-            return f"Successfully restored {path} from backup."
-        
-        # If no path specified, look at recent changes
+        wanted = self._resolve_path(path) if path else None
         for entry in reversed(self.changes.entries):
-            if entry.action in {"write", "patch", "delete_code"}:
-                target = self._resolve_path(entry.path)
-                bak = target.with_suffix(target.suffix + ".bak")
-                if bak.exists():
-                    shutil.copy2(bak, target)
-                    bak.unlink()
-                    self.changes.record("undo", entry.path, "Restored from backup")
-                    return f"Successfully restored {entry.path} to previous version."
-        return "No recent changes with available backup (.bak) found to undo."
+            if entry.action not in self.UNDOABLE_ACTIONS or entry.undone:
+                continue
+            if wanted is not None and self._resolve_path(entry.path) != wanted:
+                continue
+            outcome = self._undo_entry(entry)
+            if outcome:
+                entry.undone = True
+                self.changes.record("undo", entry.path, outcome)
+                return f"Undid {entry.action} of {entry.path}: {outcome}."
+        scope = f" for {path}" if path else ""
+        return f"No change{scope} left to undo."
+
+    def _undo_entry(self, entry: ChangeEntry) -> str:
+        """Revert one change; returns what was done, or "" when it cannot be."""
+        target = self._resolve_path(entry.path)
+        if entry.checkpoint and self.checkpoints.available:
+            try:
+                rel = target.resolve().relative_to(self.project_root.resolve()).as_posix()
+            except ValueError:
+                rel = ""
+            if rel:
+                try:
+                    outcome = self.checkpoints.restore_path(entry.checkpoint, rel)
+                except Exception:
+                    outcome = ""
+                if outcome:
+                    self.reads.record(target) if target.exists() else self.reads.forget(target)
+                    return "restored from checkpoint" if outcome == "restored" else "removed (it did not exist before)"
+        if entry.action in ("write", "patch", "delete_code", "delete_file") and (entry.pre_text or entry.action == "write"):
+            current = target.read_bytes().decode("utf-8", errors="replace") if target.exists() else ""
+            text = edit_engine.adapt_eol(entry.pre_text, edit_engine.detect_eol(current)) if current else entry.pre_text
+            edit_engine.atomic_write_bytes(target, text.encode("utf-8"))
+            self.reads.record(target)
+            return "restored from the saved previous text"
+        return ""
 
     def _run_git(self, *args: str, timeout: int | None = None) -> tuple[int, str]:
         """Run ``git <args>`` as an argument list with ``shell=False``.

@@ -12,3 +12,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _isolated_autonomous_home(tmp_path_factory):
+    """Keep trusted-folder and checkpoint state out of the real ~/.autononymous."""
+    import os
+
+    home = tmp_path_factory.mktemp("autonomous_home")
+    previous = os.environ.get("AUTONOMOUS_HOME")
+    os.environ["AUTONOMOUS_HOME"] = str(home)
+    yield home
+    if previous is None:
+        os.environ.pop("AUTONOMOUS_HOME", None)
+    else:
+        os.environ["AUTONOMOUS_HOME"] = previous

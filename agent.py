@@ -787,7 +787,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "undo_change",
-            "description": "Revert the last file modification using its .bak backup file.",
+            "description": "Revert the last file modification (restores the shadow-git checkpoint taken before it; repeat to go further back).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1264,6 +1264,17 @@ TOOL_SCHEMAS = [
 
 
 Message = Dict[str, Any]
+
+
+@dataclass
+class RewindResult:
+    """What ``Agent.rewind_to`` did."""
+
+    prompt: str = ""
+    removed_messages: int = 0
+    restored_files: List[str] = field(default_factory=list)
+    checkpoint: str = ""
+    note: str = ""
 
 
 @dataclass
@@ -1869,6 +1880,103 @@ class Agent:
         return result
 
     # Goal-driven loop (Claude Code-style Loops: run until the goal is done)
+    # -- checkpoints and rewind ---------------------------------------------
+
+    checkpoints_enabled: bool = True
+
+    def _batch_mutates(self, calls: List[tuple]) -> bool:
+        """Whether any call in this batch changes something (so it needs a snapshot)."""
+        for name, arguments in calls:
+            if isinstance(arguments, BadToolArguments):
+                continue
+            tool = self.tool_registry.get(name) if self.tool_registry else None
+            if tool is None:
+                if not str(name).startswith("mcp__"):
+                    return True
+                continue
+            if tool.is_write_call(arguments):
+                return True
+        return False
+
+    def _snapshot_before(
+        self, calls: List[tuple], assistant_msg: Any, user_msg: Any
+    ) -> str:
+        """Snapshot the project before a mutating batch; stamp the messages with its id."""
+        if not self.checkpoints_enabled or not self._batch_mutates(calls):
+            return ""
+        store = getattr(self.tools, "checkpoints", None)
+        if store is None:
+            return ""
+        names = ",".join(str(n) for n, _ in calls)[:120]
+        commit = store.snapshot(f"before {names}")
+        if not commit:
+            if store.disabled_reason and not getattr(self, "_checkpoint_warned", False):
+                self._checkpoint_warned = True
+                self._hook_notices.append(
+                    f"Checkpoints are off for this session: {store.disabled_reason}. "
+                    "/undo falls back to the previous text kept in memory."
+                )
+            return ""
+        if isinstance(assistant_msg, dict):
+            assistant_msg["_checkpoint"] = commit
+        if isinstance(user_msg, dict) and "_checkpoint" not in user_msg:
+            user_msg["_checkpoint"] = commit
+        return commit
+
+    def checkpoint_for_cut(self, cut: int) -> str:
+        """The snapshot that holds the files as they were at ``history[cut]``.
+
+        That is the first checkpoint stamped at or after the message: the state
+        just before the first change made from there on. Empty when nothing
+        changed files after that point.
+        """
+        for message in self.history[max(1, cut):]:
+            commit = message.get("_checkpoint")
+            if commit:
+                return str(commit)
+        return ""
+
+    def rewind_to(
+        self, cut: int, restore_files: bool = True, restore_conversation: bool = True
+    ) -> "RewindResult":
+        """Go back to just before ``history[cut]`` (a user message).
+
+        Files return to their state at that point (see ``checkpoint_for_cut``)
+        and the conversation is cut there, so the model and the project agree
+        about what has happened. The prompt text is handed back so it can be
+        edited and sent again. A snapshot of the pre-rewind state is taken
+        first, so a rewind can itself be reversed.
+        """
+        if not (0 < cut < len(self.history)) or self.history[cut].get("role") != "user":
+            raise ValueError("rewind target must be a user message in the history")
+        prompt = self.history[cut].get("content")
+        prompt = prompt if isinstance(prompt, str) else ""
+        result = RewindResult(prompt=prompt)
+        if restore_files:
+            commit = self.checkpoint_for_cut(cut)
+            result.checkpoint = commit
+            if commit:
+                from core.checkpoints import CheckpointError
+
+                try:
+                    result.restored_files = self.tools.checkpoints.restore(commit)
+                except CheckpointError as exc:
+                    result.note = f"Files were not restored: {exc}"
+                else:
+                    from core.edit_engine import ReadTracker
+
+                    # The files changed under the model; make it read them again.
+                    self.tools.reads = ReadTracker()
+                    self._read_state.clear()
+            else:
+                result.note = "No file changes were made after that point."
+        if restore_conversation:
+            result.removed_messages = len(self.history) - cut
+            self.history = self.history[:cut]
+            if self._loop_detector is not None:
+                self._loop_detector.reset()
+        return result
+
     # -- loop detection -----------------------------------------------------
 
     def _get_loop_detector(self) -> Optional[LoopDetector]:
@@ -2198,7 +2306,12 @@ class Agent:
         self._working_memory.put("goal", text[:2000], importance=1.0, pinned=True)
 
     def _messages_for_model(self, selected_skills: List[Skill]) -> List[Message]:
-        messages = [dict(message) for message in self.history]
+        # Keys starting with "_" are private bookkeeping (e.g. _checkpoint) and
+        # must never reach a backend, which rejects unknown message fields.
+        messages = [
+            {k: v for k, v in message.items() if not k.startswith("_")}
+            for message in self.history
+        ]
         if not messages:
             return [{"role": "system", "content": self._build_system_prompt(selected_skills)}]
         messages[0] = {
@@ -3253,6 +3366,7 @@ class Agent:
         # new user message is added so the cleared prefix stays stable.
         self._maybe_microcompact()
         self.add_user_message(user_content)
+        turn_user_msg = self.history[-1]
         # Pin the goal so compaction and long tool loops cannot drop it.
         self._pin_goal(user_content)
         selected_skills = self._select_skills(user_content)
@@ -3495,7 +3609,14 @@ class Agent:
                         if spotted is not None and loop_signal is None:
                             loop_signal = spotted
 
-                results = self._execute_tool_batch(parsed, on_tool_call, prefetched)
+                # Snapshot the project before anything that changes it runs.
+                self.tools.changes.current_checkpoint = self._snapshot_before(
+                    parsed, response_msg, turn_user_msg
+                )
+                try:
+                    results = self._execute_tool_batch(parsed, on_tool_call, prefetched)
+                finally:
+                    self.tools.changes.current_checkpoint = ""
 
                 # Feed the tool results back to the model
                 for tc, result in zip(tool_calls, results):

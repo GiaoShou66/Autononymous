@@ -74,6 +74,11 @@ class Config:
     env_passthrough: list[str] = field(default_factory=list)
     #: Web panel bind address. Loopback by default; 0.0.0.0 exposes the panel.
     web_host: str = "127.0.0.1"
+    #: Shadow-git checkpoints before mutating tool batches (core/checkpoints.py).
+    checkpoints: bool = True
+    #: Where shadow repositories live; "" means ~/.autononymous/history.
+    checkpoint_dir: str = ""
+    checkpoint_timeout: int = 60
     #: Loop detection (core/loop_detection.py): same call repeated, repeated text.
     loop_detection: bool = True
     loop_tool_repeat: int = 5
@@ -401,6 +406,17 @@ def load_config(
         or "127.0.0.1"
     )
 
+    checkpoints = _get_bool(yaml_cfg, "checkpoints", "AI_AGENT_CHECKPOINTS", True)
+    checkpoint_dir = str(
+        os.environ.get("AI_AGENT_CHECKPOINT_DIR") or yaml_cfg.get("checkpoint_dir") or ""
+    ).strip()
+    checkpoint_timeout = max(5, _get_int(yaml_cfg, "checkpoint_timeout", "AI_AGENT_CHECKPOINT_TIMEOUT", 60))
+    from core.checkpoints import checkpoint_settings
+    from pathlib import Path as _Path
+
+    checkpoint_settings.enabled = checkpoints
+    checkpoint_settings.timeout = checkpoint_timeout
+    checkpoint_settings.root = _Path(checkpoint_dir).expanduser() if checkpoint_dir else None
     loop_detection = _get_bool(yaml_cfg, "loop_detection", "AI_AGENT_LOOP_DETECTION", True)
     loop_tool_repeat = max(2, _get_int(yaml_cfg, "loop_tool_repeat", "AI_AGENT_LOOP_TOOL_REPEAT", 5))
     loop_llm_check = _get_bool(yaml_cfg, "loop_llm_check", "AI_AGENT_LOOP_LLM_CHECK", False)
@@ -416,6 +432,9 @@ def load_config(
     set_require_read_before_edit(require_read_before_edit)
 
     return Config(
+        checkpoints=checkpoints,
+        checkpoint_dir=checkpoint_dir,
+        checkpoint_timeout=checkpoint_timeout,
         loop_detection=loop_detection,
         loop_tool_repeat=loop_tool_repeat,
         loop_llm_check=loop_llm_check,

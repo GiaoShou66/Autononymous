@@ -114,6 +114,15 @@ compact_threshold: 40
 # seconds to sleep between cycles (0 = run back-to-back).
 loop_max_cycles: 10
 loop_interval_seconds: 0
+# Checkpoints. Before every batch of file-changing tool calls the project is
+# snapshotted into a private git repo under checkpoint_dir (default
+# ~/.autononymous/history/<project>), never touching your own .git. /undo steps
+# back one change at a time; /rewind (or Esc Esc on an empty prompt) restores
+# files and conversation together. Needs git. Files your .gitignore ignores are
+# not snapshotted.
+checkpoints: true
+checkpoint_dir: ""
+checkpoint_timeout: 60
 # Loop detection. Stops an agent that repeats itself: the same tool with the
 # same arguments loop_tool_repeat times in a row, or the same 50 characters of
 # prose 10 times (code fences ignored). In /loop and /autonomous the model is

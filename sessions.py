@@ -8,6 +8,27 @@ from typing import Any, Dict, List
 
 DEFAULT_SESSIONS_DIR = ".agent_sessions"
 
+#: Message key holding the shadow-git checkpoint id (core/checkpoints.py). It is
+#: saved with the history, so /rewind still works after a session is resumed,
+#: and stripped before messages are sent to a model (Agent._messages_for_model).
+CHECKPOINT_KEY = "_checkpoint"
+
+
+def checkpoint_of(message: Dict[str, Any]) -> str:
+    """The checkpoint id stamped on ``message``, or ""."""
+    value = message.get(CHECKPOINT_KEY)
+    return value if isinstance(value, str) else ""
+
+
+def checkpoints_in(history: List[Dict[str, Any]]) -> List[str]:
+    """Checkpoint ids in history order, without repeats."""
+    seen: List[str] = []
+    for message in history:
+        commit = checkpoint_of(message)
+        if commit and commit not in seen:
+            seen.append(commit)
+    return seen
+
 
 def _repair_orphaned_tool_messages(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
