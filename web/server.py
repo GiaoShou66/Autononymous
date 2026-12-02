@@ -3,8 +3,10 @@ Web Panel Backend Server
 Connects the modern web UI to the AI agent
 """
 
-from flask import Flask, request, jsonify, send_from_directory, Response
+from flask import Flask, request, jsonify, send_from_directory, Response, redirect
 from flask_cors import CORS
+import hmac
+import secrets
 import sys
 import os
 import re
@@ -35,7 +37,90 @@ MEDIA_EXTS = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".mp4", ".avi", ".mkv", "
 UPLOAD_MAX_CHARS = 15_000
 
 app = Flask(__name__, static_folder='.', static_url_path='')
-CORS(app)
+
+PORT = int(os.environ.get("AI_AGENT_WEB_PORT", "5000"))
+TOKEN_HEADER = "X-Agent-Token"
+TOKEN_COOKIE = "agent_token"
+#: Fresh per process start. Printed once in the startup URL; every /api/* call
+#: must present it. Without it, any web page open in the user's browser could
+#: drive an agent that can run shell commands (this server used to bind
+#: 0.0.0.0 with CORS open to every origin and no auth at all).
+WEB_TOKEN = secrets.token_urlsafe(32)
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_WILDCARD_HOSTS = {"", "0.0.0.0", "::"}
+
+# Only the panel's own origin may call the API cross-origin. The panel itself
+# is same-origin and needs no CORS at all; this just stops other sites reading
+# responses or sending credentialed requests.
+CORS(
+    app,
+    origins=[f"http://localhost:{PORT}", f"http://127.0.0.1:{PORT}"],
+    allow_headers=["Content-Type", TOKEN_HEADER, "X-Session-Id"],
+)
+
+
+def _configured_host() -> str:
+    return (getattr(cfg, "web_host", None) or "127.0.0.1").strip()
+
+
+def _hostname(host_header: str) -> str:
+    """The hostname part of a Host header, without port or IPv6 brackets."""
+    host = (host_header or "").strip().lower()
+    if host.startswith("["):
+        return host[1:].split("]", 1)[0]
+    if host.count(":") == 1:
+        host = host.split(":", 1)[0]
+    return host
+
+
+def _host_allowed(host_header: str) -> bool:
+    """DNS-rebinding guard: only accept Host headers naming this machine.
+
+    A rebinding attack points an attacker's domain at 127.0.0.1, so the browser
+    treats the page as same-origin with us - but the Host header still carries
+    the attacker's name, which is what gets rejected here. Binding to a
+    wildcard address makes the set of valid names unknowable, so the check is
+    skipped there (the token still applies) and the startup banner warns.
+    """
+    configured = _configured_host().lower()
+    if configured in _WILDCARD_HOSTS:
+        return True
+    return _hostname(host_header) in (_LOOPBACK_HOSTS | {configured})
+
+
+def _presented_token() -> str:
+    auth = request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return request.headers.get(TOKEN_HEADER) or request.cookies.get(TOKEN_COOKIE) or ""
+
+
+def _token_ok(candidate: str) -> bool:
+    return bool(candidate) and hmac.compare_digest(
+        candidate.encode("utf-8"), WEB_TOKEN.encode("utf-8")
+    )
+
+
+@app.before_request
+def _guard():
+    """Host check on everything; token check on every /api/* route."""
+    if not _host_allowed(request.host):
+        return jsonify({'error': 'Invalid Host header'}), 403
+    if request.method == 'OPTIONS':
+        return None  # CORS preflight carries no credentials
+    if request.path == '/' and _token_ok(request.args.get('token', '')):
+        # Opened from the startup URL: remember the token in a cookie and drop
+        # it from the address bar so it does not linger in history or Referer.
+        response = redirect('/')
+        response.set_cookie(
+            TOKEN_COOKIE, WEB_TOKEN, httponly=True, samesite='Strict', path='/'
+        )
+        return response
+    if request.path.startswith('/api/') and not _token_ok(_presented_token()):
+        return jsonify({
+            'error': 'Missing or invalid token. Open the URL printed at startup.'
+        }), 401
+    return None
 
 # Global agent instance
 agent = None
@@ -98,6 +183,16 @@ _shared: dict = {}
 
 def _new_agent() -> Agent:
     """Build an Agent for one conversation on top of the shared resources."""
+    new = _build_agent()
+    # Honour cfg.permission_mode like the CLI does. The web panel used to ignore
+    # it, so "plan" and "default" (ask before edits) had no effect here.
+    mode = getattr(cfg, "permission_mode", "accept-edits")
+    new.plan_mode = mode == "plan"
+    new.require_approval = mode == "default"
+    return new
+
+
+def _build_agent() -> Agent:
     return Agent(
         model=ModelClient(
             model_name=_shared["model_name"],
@@ -960,12 +1055,19 @@ def main():
     # Start server
     print("\n" + "=" * 60)
     print("Server starting...")
-    print(f"Web Panel: http://localhost:5000")
-    print(f"API: http://localhost:5000/api")
+    host = _configured_host()
+    shown = "127.0.0.1" if host in _WILDCARD_HOSTS else host
+    print(f"Web Panel: http://{shown}:{PORT}/?token={WEB_TOKEN}")
+    print("Open that exact URL once; the token is kept in a cookie after that.")
     print("=" * 60)
+    if host not in _LOOPBACK_HOSTS:
+        print(
+            f"WARNING: web_host is '{host}', so other machines can reach this panel. "
+            "The token is the only protection and traffic is unencrypted HTTP."
+        )
     print("\nPress Ctrl+C to stop\n")
-    
-    app.run(host='0.0.0.0', port=5000, debug=False, threaded=True)
+
+    app.run(host=host, port=PORT, debug=False, threaded=True)
 
 if __name__ == '__main__':
     main()

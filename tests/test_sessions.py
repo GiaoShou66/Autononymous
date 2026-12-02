@@ -114,11 +114,18 @@ def server(monkeypatch):
     yield srv, made
 
 
+def authed_client(srv):
+    """Flask test client that presents the panel's per-run API token."""
+    client = srv.app.test_client()
+    client.environ_base["HTTP_X_AGENT_TOKEN"] = srv.WEB_TOKEN
+    return client
+
+
 def post_chat(srv, message, session_id=None):
     body = {"message": message}
     if session_id is not None:
         body["session_id"] = session_id
-    return srv.app.test_client().post("/api/chat", json=body)
+    return authed_client(srv).post("/api/chat", json=body)
 
 
 class TestSessionIsolation:
@@ -248,13 +255,13 @@ class TestEviction:
 class TestSessionIdSources:
     def test_query_parameter_is_read(self, server):
         srv, _ = server
-        r = srv.app.test_client().get("/api/config?session_id=from-query")
+        r = authed_client(srv).get("/api/config?session_id=from-query")
         assert r.status_code == 200
         assert "from-query" in srv._sessions
 
     def test_header_is_read(self, server):
         srv, _ = server
-        r = srv.app.test_client().get("/api/config", headers={"X-Session-Id": "from-header"})
+        r = authed_client(srv).get("/api/config", headers={"X-Session-Id": "from-header"})
         assert r.status_code == 200
         assert "from-header" in srv._sessions
 
