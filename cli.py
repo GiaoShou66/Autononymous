@@ -46,7 +46,8 @@ from autonomous import AutonomousAgent, AutonomousConfig
 from config import load_config
 from memory import AgentMemory
 from models import ModelClient
-from hooks import HookManager, load_settings, settings_path
+from core.trust import load_project_settings, prompt_trust
+from hooks import HookManager, settings_path
 from sessions import SessionStore
 from skills import SkillRegistry
 from tools import ProjectTools, ChangeTracker, fetch_url, search_web
@@ -1629,7 +1630,8 @@ def main(
     skill_registry = SkillRegistry(cfg.skills_root)
     memory_path = cfg.memory_path or (cfg.project_root / ".agent_memory.json")
     agent_memory = AgentMemory.load(memory_path, max_lessons=cfg.memory_max_lessons)
-    settings = load_settings(cfg.project_root)
+    # Project hooks run shell commands, so they load only from trusted folders.
+    settings = load_project_settings(cfg.project_root, ask=prompt_trust)
     hook_manager = HookManager(settings["hooks"], cfg.project_root)
     agent = Agent(
         model=model_client,
@@ -1661,7 +1663,7 @@ def main(
 
     def reload_hooks() -> None:
         """Re-read .agent/settings.json into the live agent."""
-        fresh = load_settings(cfg.project_root)
+        fresh = load_project_settings(cfg.project_root, ask=prompt_trust)
         old_session = agent.hooks.session_id if agent.hooks else ""
         agent.hooks = HookManager(fresh["hooks"], cfg.project_root)
         if old_session:

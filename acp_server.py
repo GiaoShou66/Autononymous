@@ -373,7 +373,8 @@ def build_agent(cwd: Path, mcp_servers: Dict[str, Dict[str, Any]]) -> Any:
     """Build an Agent for `cwd` the way cli.py does, plus the editor's MCP servers."""
     from agent import Agent
     from config import load_config
-    from hooks import HookManager, load_settings
+    from core.trust import load_project_settings
+    from hooks import HookManager
     from mcp_client import MCPClientManager
     from memory import AgentMemory
     from models import ModelClient
@@ -405,7 +406,10 @@ def build_agent(cwd: Path, mcp_servers: Dict[str, Dict[str, Any]]) -> Any:
         reasoning_model=cfg.reasoning_model,
     )
     memory_path = cfg.memory_path or (cfg.project_root / ".agent_memory.json")
-    settings = load_settings(cfg.project_root)
+    # The editor opens projects without asking, so a project's hooks must not
+    # run until the user trusts the folder. Declined hooks are kept on the agent
+    # and offered once at the first prompt (AcpServer._offer_trust).
+    settings = load_project_settings(cfg.project_root)
     agent = Agent(
         model=model_client,
         tools=tools,
@@ -425,6 +429,7 @@ def build_agent(cwd: Path, mcp_servers: Dict[str, Dict[str, Any]]) -> Any:
     agent.plan_mode = cfg.permission_mode == "plan"
     agent.require_approval = cfg.permission_mode == "default"
     agent.auto_use_skills = cfg.auto_use_skills
+    agent.untrusted_project_hooks = settings.get("untrusted_hooks") or None
     return agent
 
 
@@ -810,8 +815,62 @@ class AcpServer:
             for waiter in self._pending.values():
                 waiter["event"].set()
 
+    def _offer_trust(self, session: Session) -> None:
+        """Ask once whether to trust this folder's project hooks.
+
+        Hooks run shell commands, and the editor opens folders without asking,
+        so they are withheld until the user agrees. This is asked at the first
+        prompt rather than at session/new: the client does not know the session
+        id until session/new has returned, so it could not show the question.
+        """
+        agent = session.agent
+        hooks = getattr(agent, "untrusted_project_hooks", None)
+        if not hooks:
+            return
+        agent.untrusted_project_hooks = None  # once per session, whatever the answer
+        from core.trust import describe_hooks, trust_folder
+        from hooks import HookManager
+
+        try:
+            result = self.request(
+                "session/request_permission",
+                {
+                    "sessionId": session.id,
+                    "toolCall": {
+                        "toolCallId": uuid.uuid4().hex,
+                        "title": "Trust this folder's project hooks?",
+                        "kind": "execute",
+                        "status": "pending",
+                        "content": [{
+                            "type": "content",
+                            "content": _text_block(
+                                f"{session.cwd} defines hooks that run shell commands "
+                                f"automatically: {describe_hooks(hooks)}. Only trust "
+                                "folders whose contents you wrote or have reviewed."
+                            ),
+                        }],
+                    },
+                    "options": [
+                        {"optionId": "trust-folder", "name": "Trust folder and load hooks",
+                         "kind": "allow_always"},
+                        {"optionId": "no-trust", "name": "Don't load project hooks",
+                         "kind": "reject_once"},
+                    ],
+                },
+            )
+        except Exception as exc:  # a failed question is a refusal
+            _log(f"trust prompt failed for {session.cwd}: {exc!r}")
+            return
+        outcome = (result or {}).get("outcome") or {}
+        if outcome.get("outcome") != "selected" or outcome.get("optionId") != "trust-folder":
+            return
+        trust_folder(session.cwd)
+        agent.hooks = HookManager(hooks, session.cwd)
+        self._session_start(session, "startup")
+
     def on_prompt(self, params: Dict[str, Any]) -> Dict[str, Any]:
         session = self._session(params)
+        self._offer_trust(session)
         with self._turn_lock:
             session.queued_prompts = max(0, session.queued_prompts - 1)
             if session.cancel_queued:

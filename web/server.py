@@ -29,6 +29,7 @@ from memory import AgentMemory
 from autonomous import AutonomousAgent, AutonomousConfig
 from mcp_client import MCPClientManager
 from hooks import HookManager
+from core.trust import load_project_settings
 from media import analyze_media, encode_image_base64, get_image_info
 
 # Attachments the "+" / paperclip buttons can upload inline into a message.
@@ -326,12 +327,9 @@ def initialize_agent():
 
     cfg = load_config()
 
-    settings_path = cfg.project_root / ".agent" / "settings.json"
-    if settings_path.exists():
-        with open(settings_path) as f:
-            settings = json.load(f)
-    else:
-        settings = {"hooks": []}
+    # No terminal to ask on, so an untrusted folder simply gets no project
+    # hooks. Trust it once from the CLI, or list it in trusted_folders.json.
+    settings = load_project_settings(cfg.project_root)
 
     memory_path = cfg.memory_path or (cfg.project_root / ".agent_memory.json")
 

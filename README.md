@@ -22,7 +22,7 @@ python -m pip install -r requirements.txt
 
 # 3. Run it
 start_cli.bat          # terminal agent (Claude Code style CLI)
-start_web_panel.bat    # browser web panel (http://localhost:5000)
+start_web_panel.bat    # browser web panel (open the tokenised URL it prints)
 ```
 
 On macOS/Linux, use `start_cli.sh` / `start_web_panel.sh` (`chmod +x` them first).
@@ -79,7 +79,8 @@ kept, not lost — instead of killing the whole REPL.
 ### Web Panel (`web/server.py`)
 
 A Flask server with a browser chat UI (`web/index.html`, `index.js`,
-`styles.css`). Run `start_web_panel.bat`, open `http://localhost:5000`.
+`styles.css`). Run `start_web_panel.bat` and open the URL it prints:
+`http://127.0.0.1:5000/?token=...` (see [Security](#security)).
 Supports chat, streaming, file upload, mode/model switching, and the
 autonomous task runner, over a JSON/SSE API (`/api/chat`, `/api/chat/stream`,
 `/api/upload`, `/api/autonomous/<command>`, `/api/routing`, `/api/clear`,
@@ -286,6 +287,46 @@ On Linux/macOS the Python is `.venv/bin/python`. The project the editor has open
 
 Not supported yet: image and audio prompts, `ask_user_question` (the agent asks in its reply instead), and editing through the editor's unsaved buffers (files are written to disk and the editor reloads them).
 
+## Security
+
+The agent can run shell commands and edit files, so the defaults are locked down.
+
+**Web panel.** It binds to `127.0.0.1` only (`web_host` in `config.yaml`, or
+`AI_AGENT_WEB_HOST`). At startup it generates a random token and prints it in the
+URL; open that exact URL once and the token is kept in an HttpOnly cookie (the
+page then redirects so it leaves the address bar). Every `/api/*` call needs the
+token, as that cookie, an `X-Agent-Token` header, or `Authorization: Bearer`.
+Requests whose `Host` header is not `localhost`/`127.0.0.1`/`::1` are rejected
+(DNS-rebinding guard) and CORS allows only the panel's own origin. The panel also
+applies `permission_mode` (`plan`, `default` = ask before edits, `accept-edits`).
+Setting `web_host` to `0.0.0.0` exposes it to your network over plain HTTP: the
+Host check is then skipped and the token is the only protection. Port:
+`AI_AGENT_WEB_PORT` (default 5000).
+
+**Trusted folders.** A project's `.agent/settings.json` hooks run shell commands
+automatically, so they load only from folders you have trusted. The CLI asks once
+(`Trust this folder and run its hooks? [y/N]`; no terminal means no); the ACP
+server asks through an editor permission prompt on the first message; the web
+panel cannot ask and simply skips them. Trust is remembered in
+`~/.autononymous/trusted_folders.json`, a JSON list of folder paths (trusting a
+folder trusts everything under it). Edit that file to add or revoke. Set
+`AUTONOMOUS_HOME` to keep it elsewhere.
+
+**Secrets stay out of child processes.** `run_command`, background jobs, hooks and
+`run_python` get a copy of the environment without any variable whose name
+contains `TOKEN`, `SECRET`, `PASSWORD`, `KEY` or `CREDENTIAL` (case-insensitive),
+or whose value looks like a private key. To let specific names through, list them:
+
+```yaml
+env_passthrough: [GITHUB_TOKEN, AWS_PROFILE]
+```
+
+**Other guards.** The git tools pass arguments as a list and never go through a
+shell, so a file name or commit message cannot inject commands. `http_request` is
+read-only only for `GET` and `HEAD`; any other method is a write, blocked in plan
+mode and subject to approval. Subagents inherit plan mode and the approval
+setting of the agent that started them.
+
 ## Configuration
 
 Everything lives in `config.yaml`. Key sections:
@@ -298,6 +339,7 @@ Everything lives in `config.yaml`. Key sections:
 - **Autonomous features**: `enable_auto_continuation`, `enable_iteration`,
   `enable_loops`, `enable_task_decomposition`, `enable_self_correction`,
   `enable_streaming`, plus their `max_*` / timeout counterparts
+- **Security**: `web_host`, `env_passthrough` (see [Security](#security))
 - **MCP servers**: `mcp_servers` — stdio or remote tool servers the agent
   connects to at startup (filesystem access is enabled by default)
 

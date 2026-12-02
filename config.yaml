@@ -115,6 +115,13 @@ compact_threshold: 40
 # seconds to sleep between cycles (0 = run back-to-back).
 loop_max_cycles: 10
 loop_interval_seconds: 0
+# Web panel bind address. Loopback by default; "0.0.0.0" exposes the panel to
+# your network (the per-run token is then the only protection). See README.
+web_host: "127.0.0.1"
+# Environment variables that child processes (run_command, background jobs,
+# hooks, run_python) may inherit even though their names look secret. Anything
+# matching TOKEN|SECRET|PASSWORD|KEY|CREDENTIAL is otherwise removed.
+env_passthrough: []
 # MCP servers the agent connects to at startup. Each entry is either a stdio
 # server (command + args) or a remote server (url + optional headers/transport).
 # ${ENV_VAR} placeholders expand from the environment at connect time.
