@@ -327,6 +327,45 @@ read-only only for `GET` and `HEAD`; any other method is a write, blocked in pla
 mode and subject to approval. Subagents inherit plan mode and the approval
 setting of the agent that started them.
 
+## Editing, undo and long sessions
+
+**Edits.** `apply_patch` must match exactly once (add surrounding lines, or pass
+`replace_all`). It tries the exact text, then the text with curly quotes, dashes
+and special spaces folded to ASCII, then line by line ignoring trailing
+whitespace; a miss is reported with the closest lines and their numbers, and a
+fuzzy match is never applied. CRLF/LF and a BOM are kept, and writes are atomic
+(temp file + replace, retried when Windows has the file briefly locked). An
+existing file must have been read, and be unchanged since, before
+`write_file`/`apply_patch` will change it (`require_read_before_edit`).
+
+**Checkpoints, `/undo`, `/rewind`.** Before every batch of file-changing tool
+calls the project is snapshotted into a private git repository under
+`~/.autononymous/history/<project>` (`checkpoint_dir`); your own `.git` is never
+touched. `/undo [file]` steps back one change at a time. `/rewind` (or `Esc Esc`
+on an empty prompt) goes back to before an earlier message and restores the
+files and the conversation together; `/rewind N --files` or `--conversation`
+does one half. A rewind is itself snapshotted first. Needs `git`; files ignored
+by your `.gitignore` and anything outside the project folder are not covered.
+`.bak` files are no longer written. Turn off with `checkpoints: false`.
+
+**Context window.** `context_window` (tokens, `0` = automatic) overrides a
+per-model table; a llama.cpp server is asked for its real `n_ctx`. The same
+value is sent to Ollama as `num_ctx` (table values are capped at 32768 unless you
+set it, because Ollama allocates memory for all of it). Auto-compaction triggers
+at `compact_at_percent` of the window and no longer needs persistent memory.
+It cuts only at a plain user message, and if the summary comes back empty or the
+context would not shrink, history is kept and auto-compaction stops for the
+session. Token counts are estimated as 0.33 per ASCII character and 1.5 per
+other character.
+
+**Loop detection.** `loop_detection` (on) stops the same tool call with the same
+arguments `loop_tool_repeat` (5) times in a row, and a 50-character passage of
+prose repeated 10 times (code fences ignored). In `/loop` and `/autonomous` the
+model is told to change strategy; interactively you are asked. `loop_llm_check`
+(off) adds a cheap-model judgement after turn 30 (`loop_check_model`, default
+`fast_model`), halting above 90% confidence. Tool-call arguments that are not
+valid JSON are reported back to the model instead of becoming `{}`.
+
 ## Configuration
 
 Everything lives in `config.yaml`. Key sections:
@@ -340,6 +379,9 @@ Everything lives in `config.yaml`. Key sections:
   `enable_loops`, `enable_task_decomposition`, `enable_self_correction`,
   `enable_streaming`, plus their `max_*` / timeout counterparts
 - **Security**: `web_host`, `env_passthrough` (see [Security](#security))
+- **Editing & sessions**: `require_read_before_edit`, `checkpoints`, `checkpoint_dir`,
+  `checkpoint_timeout`, `context_window`, `loop_detection`, `loop_tool_repeat`,
+  `loop_llm_check`, `loop_check_model` (see [Editing, undo and long sessions](#editing-undo-and-long-sessions))
 - **MCP servers**: `mcp_servers` — stdio or remote tool servers the agent
   connects to at startup (filesystem access is enabled by default)
 
