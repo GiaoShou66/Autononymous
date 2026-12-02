@@ -76,6 +76,9 @@ class Config:
     web_host: str = "127.0.0.1"
     #: Verification (verify.py): roll back edits that break a parseable file.
     verify_rollback: bool = True
+    #: Hooks: output longer than this is saved to a file; global hooks from ~/.autononymous/settings.json.
+    hook_output_max_chars: int = 3000
+    global_hooks: bool = True
     #: Command sandbox (core/sandbox.py): auto | off | read-only | workspace-write.
     sandbox_mode: str = "auto"
     #: Language-server diagnostics (core/lsp.py): off | on (also at git_commit).
@@ -425,6 +428,11 @@ def load_config(
     )
 
     verify_rollback = _get_bool(yaml_cfg, "verify_rollback", "AI_AGENT_VERIFY_ROLLBACK", True)
+    hook_output_max_chars = max(200, _get_int(yaml_cfg, "hook_output_max_chars", "AI_AGENT_HOOK_OUTPUT_MAX_CHARS", 3000))
+    global_hooks = _get_bool(yaml_cfg, "global_hooks", "AI_AGENT_GLOBAL_HOOKS", True)
+    import hooks as _hooks
+
+    _hooks.configure(hook_output_max_chars, global_hooks)
     from core.sandbox import normalize_mode as _sandbox_mode
 
     sandbox_mode = _sandbox_mode(os.environ.get("AI_AGENT_SANDBOX_MODE") or yaml_cfg.get("sandbox_mode") or "auto")
@@ -485,6 +493,8 @@ def load_config(
     return Config(
         verify_rollback=verify_rollback,
         sandbox_mode=sandbox_mode,
+        hook_output_max_chars=hook_output_max_chars,
+        global_hooks=global_hooks,
         lsp_diagnostics=lsp_diagnostics,
         lsp_timeout=lsp_timeout,
         verify_treesitter=verify_treesitter,

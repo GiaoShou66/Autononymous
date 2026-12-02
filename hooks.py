@@ -25,8 +25,22 @@ HOOK_EVENTS = (
     "SubagentStart",
     "SubagentStop",
     "PermissionDenied",
+    "PermissionRequest",
     "ConfigChange",
 )
+#: Hook output longer than this is saved to a file; the model gets a preview and the path.
+MAX_HOOK_OUTPUT_CHARS = 3000
+HOOK_OUTPUT_PREVIEW_CHARS = 1500
+#: Load ~/.autononymous/settings.json hooks as well as the project's.
+GLOBAL_HOOKS = True
+
+
+def configure(max_output_chars: int = 3000, global_hooks: bool = True) -> None:
+    """Apply config.yaml ``hook_output_max_chars`` / ``global_hooks``."""
+    global MAX_HOOK_OUTPUT_CHARS, HOOK_OUTPUT_PREVIEW_CHARS, GLOBAL_HOOKS
+    MAX_HOOK_OUTPUT_CHARS = max(200, int(max_output_chars))
+    HOOK_OUTPUT_PREVIEW_CHARS = min(1500, MAX_HOOK_OUTPUT_CHARS // 2)
+    GLOBAL_HOOKS = bool(global_hooks)
 #: Values a hook may return as ``permissionDecision``.
 PERMISSION_DECISIONS = ("allow", "deny", "ask")
 
@@ -49,6 +63,25 @@ def load_settings(project_root: Path | str) -> Dict[str, Any]:
     if not isinstance(data.get("hooks"), dict):
         data["hooks"] = {}
     return data
+
+
+def global_settings_path() -> Path:
+    """``~/.autononymous/settings.json``: hooks that apply to every project."""
+    from core.trust import home_dir
+
+    return home_dir() / SETTINGS_FILE
+
+
+def load_global_hooks() -> Dict[str, Any]:
+    path = global_settings_path()
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    return hooks if isinstance(hooks, dict) else {}
 
 
 def save_settings(project_root: Path | str, data: Dict[str, Any]) -> Path:
@@ -100,6 +133,7 @@ class HookManager:
         hooks: Optional[Dict[str, Any]],
         cwd: Path | str,
         timeout: int = 30,
+        include_global: Optional[bool] = None,
     ) -> None:
         self.cwd = Path(cwd)
         self.timeout = timeout
@@ -107,9 +141,15 @@ class HookManager:
         self.session_id = uuid.uuid4().hex
         self.transcript_path = ""
         self.hooks: Dict[str, List[Dict[str, str]]] = {}
-        for event, entries in (hooks or {}).items():
-            if event in HOOK_EVENTS and isinstance(entries, list):
-                self.hooks[event] = self._flatten(entries)
+        # Global hooks (~/.autononymous/settings.json) run first, then the
+        # project's. They are the user's own, so no folder-trust check applies.
+        if include_global is None:
+            include_global = GLOBAL_HOOKS
+        sources = [load_global_hooks() if include_global else {}, hooks or {}]
+        for source in sources:
+            for event, entries in source.items():
+                if event in HOOK_EVENTS and isinstance(entries, list):
+                    self.hooks.setdefault(event, []).extend(self._flatten(entries))
 
     @staticmethod
     def _flatten(entries: List[Any]) -> List[Dict[str, str]]:
@@ -182,24 +222,45 @@ class HookManager:
                 continue
 
             stdout = (proc.stdout or "").strip()
-            stderr = (proc.stderr or "").strip()
+            stderr = self._spill((proc.stderr or "").strip(), event)
             if proc.returncode == 0:
                 parsed = self._parse_json_output(stdout)
                 if parsed is None:
                     if stdout:
-                        outcome.context = (outcome.context + "\n" + stdout).strip()
+                        outcome.context = (outcome.context + "\n" + self._spill(stdout, event)).strip()
                 elif self._apply_json(outcome, parsed, hook["command"]):
+                    outcome.message = self._spill(outcome.message, event)
                     return outcome
             elif proc.returncode == 2:
                 outcome.blocked = True
-                outcome.message = stderr or stdout or f"Blocked by hook: {hook['command']}"
+                outcome.message = stderr or self._spill(stdout, event) or f"Blocked by hook: {hook['command']}"
                 return outcome
             else:
                 outcome.warnings.append(
                     f"hook exited {proc.returncode}: {hook['command']}"
                     + (f" ({stderr})" if stderr else "")
                 )
+        outcome.context = self._spill(outcome.context, event)
+        outcome.permission_reason = self._spill(outcome.permission_reason, event)
         return outcome
+
+    def _spill(self, text: str, event: str) -> str:
+        """Save hook output over MAX_HOOK_OUTPUT_CHARS to a file; return a preview + path."""
+        if len(text) <= MAX_HOOK_OUTPUT_CHARS or "[hook output saved to " in text:
+            return text
+        from core.trust import home_dir
+
+        folder = home_dir() / "hook-output" / self.session_id
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"{event}-{uuid.uuid4().hex[:8]}.txt"
+            path.write_text(text, encoding="utf-8")
+        except OSError:
+            return text[:MAX_HOOK_OUTPUT_CHARS] + "\n...[hook output truncated]"
+        return (
+            text[:HOOK_OUTPUT_PREVIEW_CHARS].rstrip()
+            + f"\n...[hook output saved to {path} ({len(text)} chars); read it for the rest]"
+        )
 
     @staticmethod
     def _parse_json_output(stdout: str) -> Optional[Dict[str, Any]]:

@@ -2736,6 +2736,8 @@ class Agent:
             # does not skip approval: a hook can tighten policy, not loosen it.
             if pre.updated_input is not None:
                 arguments = pre.updated_input
+            if pre.permission_decision == "ask":
+                self._hook_forced_ask = pre.permission_reason or "a PreToolUse hook asked for confirmation"
             pre_context = pre.context
             if pre.system_message:
                 self._hook_notices.append(pre.system_message)
@@ -2759,7 +2761,10 @@ class Agent:
             user_message=self.history[-1].get("content", "") if self.history else "",
             conversation_history=self.history,
         )
-        result_obj = self.tool_dispatcher.dispatch(tool_ctx)
+        try:
+            result_obj = self.tool_dispatcher.dispatch(tool_ctx)
+        finally:
+            self._hook_forced_ask = ""
 
         if result_obj.success:
             result = result_obj.output
@@ -2794,6 +2799,30 @@ class Agent:
         if pre_context:
             result = f"{result}\n\n[PreToolUse hook context] {pre_context}"
         return self._spill_large_result(name, result)
+
+    def _permission_request_hook(self, name: str, arguments: dict, detail: str) -> str:
+        """Run PermissionRequest hooks at the point a person would be asked.
+
+        Returns "allow" (auto-approve), "deny", or "" (ask as usual). It runs
+        only where approval is needed, after plan mode and before the
+        permission policy, so an "allow" replaces the prompt and nothing else:
+        a deny from plan mode, a PreToolUse hook, path containment or the
+        permission rules still wins.
+        """
+        if not (self.hooks and self.hooks.has("PermissionRequest")):
+            return ""
+        outcome = self._fire_hook(
+            "PermissionRequest",
+            {"tool_name": name, "tool_input": arguments, "description": detail},
+            tool_name=name,
+        )
+        if outcome is None:
+            return ""
+        if outcome.blocked or outcome.permission_decision == "deny":
+            return "deny"
+        if outcome.permission_decision == "allow":
+            return "allow"
+        return ""
 
     def _fire_hook(self, event: str, payload: dict, tool_name: str = "") -> Any:
         """Run a notification-style hook. Never raises; returns the outcome or None.
@@ -3465,14 +3494,22 @@ class Agent:
             # contexts. The metadata was right; the enforcement branch simply
             # vanished. Absence of an approver now means refusal.
             if tool is not None:
-                needs_approval = tool.approval == "always" or (
+                forced = getattr(self, "_hook_forced_ask", "")
+                needs_approval = bool(forced) or tool.approval == "always" or (
                     tool.approval == "mutating" and self.require_approval
                 )
                 if needs_approval:
                     detail = self._describe_mutation(name, arguments)
                     if tool.is_destructive:
                         detail = f"IRREVERSIBLE. {detail}"
-                    if self._approval_cb is None:
+                    if forced:
+                        detail = f"{detail} (hook: {forced})"
+                    verdict = self._permission_request_hook(name, arguments, detail)
+                    if verdict == "deny":
+                        return f"Blocked by PermissionRequest hook: {name} was not executed."
+                    if verdict == "allow":
+                        pass  # approved by hook; the permission checks below still apply
+                    elif self._approval_cb is None:
                         return (
                             f"Blocked: '{name}' requires approval, but this run "
                             "has no approver attached. Re-run from an "
@@ -3480,7 +3517,7 @@ class Agent:
                             "callback. (Destructive tools do not run "
                             "unattended.)"
                         )
-                    if not self._approval_cb(name, detail):
+                    elif not self._approval_cb(name, detail):
                         return f"Change rejected by user: {name} was not executed."
 
             if self.mcp and self.mcp.has_tool(name):
