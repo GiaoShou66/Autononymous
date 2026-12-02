@@ -111,7 +111,10 @@ class CodeInterpreter:
         timeout: float = 30.0,
         cwd: Optional[Path] = None,
         output_limit: int = 20000,
+        sandbox_gate: Optional[Any] = None,
     ) -> None:
+        #: core.sandbox.SandboxGate: when it resolves to a sandbox, the worker runs inside it.
+        self.sandbox_gate = sandbox_gate
         self.python = python or sys.executable
         self.timeout = timeout
         self.cwd = str(cwd) if cwd else None
@@ -132,6 +135,13 @@ class CodeInterpreter:
                 handle.write(WORKER_SOURCE)
                 handle.close()
                 self._script = Path(handle.name)
+            sandbox = self.sandbox_gate.resolve() if self.sandbox_gate is not None else None
+            if sandbox is not None:
+                self._proc = sandbox.popen_argv(
+                    [self.python, "-u", str(self._script)], Path(self.cwd or "."), _child_env(),
+                    stdin_pipe=True, stderr_devnull=True, text=True,
+                )
+                return True
             self._proc = subprocess.Popen(
                 [self.python, "-u", str(self._script)],
                 stdin=subprocess.PIPE,
@@ -175,10 +185,18 @@ class CodeInterpreter:
     def run(self, code: str) -> CodeResult:
         """Execute a snippet, preferring the persistent worker."""
         started = time.time()
-        if self._ensure_worker():
+        try:
+            ready = self._ensure_worker()
+        except RuntimeError as exc:  # SandboxUnavailable: an unattended run fails closed
+            return CodeResult(False, str(exc), None, time.time() - started, "refused")
+        if ready:
             result = self._run_persistent(code, started)
             if result is not None:
                 return result
+        if self.sandbox_gate is not None and self.sandbox_gate.resolve() is not None:
+            # The one-shot fallback runs unsandboxed; never use it when a sandbox applies.
+            return CodeResult(False, "The sandboxed Python worker stopped; run the code again.",
+                              None, time.time() - started, "refused")
         return self._run_oneshot(code, started)
 
     def _run_persistent(self, code: str, started: float) -> Optional[CodeResult]:

@@ -114,6 +114,17 @@ compact_threshold: 40
 # seconds to sleep between cycles (0 = run back-to-back).
 loop_max_cycles: 10
 loop_interval_seconds: 0
+# Command sandbox for run_command, background jobs and run_python.
+#   auto            - off in an interactive session, workspace-write in /loop and /autonomous
+#   off             - no sandbox
+#   read-only       - commands may write only to a private temp dir
+#   workspace-write - commands may write under the project (except .git and
+#                     .autononymous) and the private temp dir
+# Backends: bwrap on Linux, sandbox-exec on macOS, a restricted token on Windows.
+# With no working backend, /loop and /autonomous refuse to run commands
+# (fail closed); an interactive session warns and runs them unsandboxed.
+# Network access is NOT blocked in this version.
+sandbox_mode: auto
 # Verification. Tier 1 (always): instant syntax checks after every write. verify_rollback
 # undoes an edit that turns a file that parsed into one that does not. Tier 2:
 # tree-sitter parsing and symbol outlines for non-Python files when

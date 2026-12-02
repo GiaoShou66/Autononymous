@@ -217,6 +217,7 @@ def _build_agent() -> Agent:
         subagent_max_concurrent=getattr(cfg, "subagent_max_concurrent", 4),
         verify_rollback=getattr(cfg, "verify_rollback", True),
         lsp_diagnostics=getattr(cfg, "lsp_diagnostics", "off"),
+        sandbox_mode=getattr(cfg, "sandbox_mode", "auto"),
         lsp_timeout=getattr(cfg, "lsp_timeout", 20.0),
         tool_discovery=getattr(cfg, "tool_discovery", "auto"),
         tool_discovery_threshold=getattr(cfg, "tool_discovery_threshold", 12),

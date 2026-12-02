@@ -428,6 +428,7 @@ def build_agent(cwd: Path, mcp_servers: Dict[str, Dict[str, Any]]) -> Any:
         subagent_max_concurrent=cfg.subagent_max_concurrent,
         verify_rollback=cfg.verify_rollback,
         lsp_diagnostics=cfg.lsp_diagnostics,
+        sandbox_mode=cfg.sandbox_mode,
         lsp_timeout=cfg.lsp_timeout,
         tool_discovery=cfg.tool_discovery,
         tool_discovery_threshold=cfg.tool_discovery_threshold,

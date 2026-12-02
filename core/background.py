@@ -122,6 +122,8 @@ class BackgroundJobs:
     """Starts, waits on, backgrounds, reads and kills shell commands."""
 
     def __init__(self) -> None:
+        #: core.sandbox.SandboxGate, installed by the agent; None runs commands normally.
+        self.gate = None
         self._jobs: Dict[str, Job] = {}
         self._lock = threading.Lock()
         self._counter = 0
@@ -142,16 +144,21 @@ class BackgroundJobs:
             kwargs["start_new_session"] = True
         from core.safe_env import sanitized_env
 
-        process = subprocess.Popen(
-            command,
-            shell=True,
-            cwd=str(cwd),
-            env=sanitized_env(),
-            stdin=subprocess.DEVNULL,  # non-interactive, like Claude Code's Bash
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            **kwargs,
-        )
+        # May raise SandboxUnavailable (a RuntimeError): unattended runs fail closed.
+        sandbox = self.gate.resolve() if self.gate is not None else None
+        if sandbox is not None:
+            process = sandbox.popen_shell(command, cwd, sanitized_env())
+        else:
+            process = subprocess.Popen(
+                command,
+                shell=True,
+                cwd=str(cwd),
+                env=sanitized_env(),
+                stdin=subprocess.DEVNULL,  # non-interactive, like Claude Code's Bash
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                **kwargs,
+            )
         with self._lock:
             self._counter += 1
             job = Job(id=f"bg{self._counter}", command=command, process=process, background=background)
@@ -340,6 +347,9 @@ class BackgroundJobs:
 
 def _kill_tree(process: subprocess.Popen) -> None:
     """Stop the shell and everything it started."""
+    if hasattr(process, "kill_tree"):  # sandboxed on Windows: terminate its Job Object
+        process.kill_tree()
+        return
     try:
         if IS_WINDOWS:
             subprocess.run(

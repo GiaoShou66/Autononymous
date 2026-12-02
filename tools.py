@@ -143,6 +143,8 @@ class ProjectTools:
     changes: ChangeTracker = field(default_factory=ChangeTracker)
     #: Shell jobs: foreground waits, background (run_in_background / Ctrl+B).
     jobs: BackgroundJobs = field(default_factory=BackgroundJobs, repr=False)
+    #: core.sandbox.SandboxGate; set by the agent (None = no sandbox).
+    sandbox_gate: Optional[Any] = field(default=None, repr=False)
     _checkpoint_store: Optional[CheckpointStore] = field(default=None, repr=False)
     #: Files read this session, so edits can be refused when the model never
     #: looked at the file or it changed since.
@@ -326,6 +328,12 @@ class ProjectTools:
         Delete a file from the project. Returns True if deleted.
         """
         target = self._resolve_path(path)
+        if self.sandbox_gate is not None and self.sandbox_gate.current_mode() != "off":
+            from core.sandbox import check_delete
+
+            refusal = check_delete(target, self.project_root)
+            if refusal:
+                raise PermissionError(refusal)
         if not target.exists():
             return False
         old_text = ""
@@ -638,12 +646,18 @@ class ProjectTools:
         be moved to the background mid-run with Ctrl+B.
         """
         if run_in_background:
-            return self.jobs.start_background(command, self.project_root)
+            return self._with_sandbox_notice(self.jobs.start_background(command, self.project_root))
         effective_timeout = timeout or self.command_timeout
         try:
-            return self.jobs.run_foreground(command, self.project_root, effective_timeout)
+            return self._with_sandbox_notice(
+                self.jobs.run_foreground(command, self.project_root, effective_timeout)
+            )
         except Exception as e:
             return f"Error running command: {e}"
+
+    def _with_sandbox_notice(self, output: str) -> str:
+        notice = self.sandbox_gate.take_notice() if self.sandbox_gate is not None else ""
+        return f"{notice}\n{output}" if notice else output
 
     def command_output(self, job_id: str | None = None) -> str:
         """New output of a background job, or the job list when no id is given."""

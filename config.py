@@ -76,6 +76,8 @@ class Config:
     web_host: str = "127.0.0.1"
     #: Verification (verify.py): roll back edits that break a parseable file.
     verify_rollback: bool = True
+    #: Command sandbox (core/sandbox.py): auto | off | read-only | workspace-write.
+    sandbox_mode: str = "auto"
     #: Language-server diagnostics (core/lsp.py): off | on (also at git_commit).
     lsp_diagnostics: str = "off"
     lsp_timeout: float = 20.0
@@ -423,6 +425,9 @@ def load_config(
     )
 
     verify_rollback = _get_bool(yaml_cfg, "verify_rollback", "AI_AGENT_VERIFY_ROLLBACK", True)
+    from core.sandbox import normalize_mode as _sandbox_mode
+
+    sandbox_mode = _sandbox_mode(os.environ.get("AI_AGENT_SANDBOX_MODE") or yaml_cfg.get("sandbox_mode") or "auto")
     lsp_diagnostics = str(
         os.environ.get("AI_AGENT_LSP_DIAGNOSTICS") or yaml_cfg.get("lsp_diagnostics") or "off"
     ).strip().lower()
@@ -479,6 +484,7 @@ def load_config(
 
     return Config(
         verify_rollback=verify_rollback,
+        sandbox_mode=sandbox_mode,
         lsp_diagnostics=lsp_diagnostics,
         lsp_timeout=lsp_timeout,
         verify_treesitter=verify_treesitter,

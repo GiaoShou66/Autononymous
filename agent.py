@@ -1496,6 +1496,9 @@ class Agent:
     verify_rollback: bool = True
     # Language-server diagnostics: "off" (only on request) or "on" (also appended to git_commit).
     lsp_diagnostics: str = "off"
+    # Command sandbox (core/sandbox.py): auto | off | read-only | workspace-write.
+    # auto = off interactively, workspace-write in /loop and /autonomous.
+    sandbox_mode: str = "auto"
     lsp_timeout: float = 20.0
     _loop_detector: Optional[Any] = field(default=None, repr=False)
     # Most nudges one turn will send before giving up on a loop.
@@ -1566,6 +1569,14 @@ class Agent:
             self.history.append({"role": "system", "content": SYSTEM_PROMPT})
         # Build the tool registry first: the dispatcher is derived from it, so
         # there is one definition of every tool rather than two tables.
+        if getattr(self.tools, "sandbox_gate", "missing") is None:
+            # Installed once per ProjectTools: a subagent sharing its parent's
+            # tools keeps the parent's gate (and the parent's unattended flag).
+            from core.sandbox import SandboxGate
+
+            gate = SandboxGate(self.tools.project_root, self.sandbox_mode, lambda: self.unattended)
+            self.tools.sandbox_gate = gate
+            self.tools.jobs.gate = gate
         self.tool_registry = build_tool_registry(self)
         self.tool_dispatcher = ToolDispatcher(create_tool_registry(self))
         # Initialize permission checker (Phase 1 security fix)
@@ -2030,8 +2041,10 @@ class Agent:
             require_approval=self.require_approval,
             subagent_max_concurrent=self.subagent_max_concurrent,
             subagent_max_depth=self.subagent_max_depth,
+            sandbox_mode=self.sandbox_mode,
         )
         child.depth = self.depth + 1
+        child.unattended = self.unattended
         if workdir is not None:
             child.checkpoints_enabled = False
         return child
@@ -3150,7 +3163,9 @@ class Agent:
         if not code.strip():
             return "run_python needs a non-empty code string."
         if self._interpreter is None:
-            self._interpreter = CodeInterpreter(cwd=self.tools.project_root)
+            self._interpreter = CodeInterpreter(
+                cwd=self.tools.project_root, sandbox_gate=getattr(self.tools, "sandbox_gate", None)
+            )
         result = self._interpreter.run(code)
         return format_code_result(result)
 
