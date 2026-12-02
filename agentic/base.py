@@ -12,7 +12,7 @@ network connection to be testable).
 Also holds the small text utilities that every strategy needs: robust JSON
 extraction from chatty model replies, 0-10 score parsing, final-answer
 extraction, majority voting for self-consistency, and a token estimate
-matching the rest of the project (bytes/4).
+matching the rest of the project (core/tokens.py).
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import hashlib
 import json
 import math
 import re
+from core.tokens import estimate_tokens as _estimate_tokens
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Tuple
 
@@ -68,8 +69,8 @@ def ask(model: Any, system: str, user: str) -> str:
 
 
 def estimate_tokens(text: str) -> int:
-    """Same rough accounting the rest of the project uses (chars/4)."""
-    return max(1, len(text or "") // 4)
+    """Same rough accounting the rest of the project uses (core/tokens.py)."""
+    return max(1, _estimate_tokens(text or ""))
 
 
 def truncate(text: str, limit: int) -> str:

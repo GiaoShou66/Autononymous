@@ -114,6 +114,10 @@ compact_threshold: 40
 # seconds to sleep between cycles (0 = run back-to-back).
 loop_max_cycles: 10
 loop_interval_seconds: 0
+# Context window in tokens. 0 = automatic: a per-model table, or what a local
+# llama.cpp/Strata server reports. The value is also sent to Ollama as num_ctx,
+# and drives token-based auto-compaction (compact_at_percent).
+context_window: 0
 # Refuse write_file / apply_patch on an existing file the model has not read in
 # this session (or that changed since). Creating new files is always allowed.
 require_read_before_edit: true

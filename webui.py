@@ -114,6 +114,7 @@ def build_agent(project_path: Optional[Path]) -> Agent:
         routing_mode=cfg.routing_mode,
         fast_model=cfg.fast_model,
         reasoning_model=cfg.reasoning_model,
+        context_window_override=cfg.context_window,
     )
     skill_registry = SkillRegistry(cfg.skills_root)
     memory_path = cfg.memory_path or (cfg.project_root / ".agent_memory.json")

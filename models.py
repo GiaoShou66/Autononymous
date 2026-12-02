@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import json
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Dict, Any, Callable
@@ -273,6 +274,9 @@ class _OllamaBackend:
     base_url: str = OLLAMA_BASE_URL
     timeout: int = 300
     reasoning: bool = False
+    #: Context window to request (Ollama's ``num_ctx``). 0 leaves the server
+    #: default, which for most models is only 2048-4096 tokens.
+    num_ctx: int = 0
 
     def _chat_endpoint(self) -> str:
         return f"{self.base_url}/api/chat"
@@ -362,7 +366,9 @@ class _OllamaBackend:
         model_name = self._resolve_model_name()
         
         # Prevent Ollama "closing '}' symbol" error by limiting payload size
-        messages = self._truncate_messages(messages)
+        messages = self._truncate_messages(
+            messages, max_chars=max(60000, int(self.num_ctx * 3 * 0.8))
+        )
         
         payload: Dict[str, Any] = {
             "model": model_name,
@@ -372,9 +378,14 @@ class _OllamaBackend:
         # Ollama's native thinking mode is typically handled by the model
         # internally or via prompt templates, not a top-level API parameter.
         # Removed payload["think"] = True as it causes 400 Bad Request.
+        options: Dict[str, Any] = {}
         num_predict = os.getenv("OLLAMA_NUM_PREDICT")
         if num_predict and num_predict.isdigit() and int(num_predict) > 0:
-            payload["options"] = {"num_predict": int(num_predict)}
+            options["num_predict"] = int(num_predict)
+        if self.num_ctx > 0:
+            options["num_ctx"] = int(self.num_ctx)
+        if options:
+            payload["options"] = options
         if tools:
             payload["tools"] = tools
 
@@ -1316,6 +1327,87 @@ class _AnthropicBackend:
         return tag_finish(result, stop_reason)
 
 
+# ---------------------------------------------------------------------------
+# Context windows
+# ---------------------------------------------------------------------------
+
+#: (substring of the lower-cased model id, window in tokens). First match wins,
+#: so more specific entries come first. Values are the providers' documented
+#: windows; ``context_window`` in config.yaml overrides all of them.
+CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
+    ("gemini-1.5-pro", 2_000_000),
+    ("gemini", 1_000_000),
+    ("claude-fable", 1_000_000),
+    ("claude-opus", 200_000),
+    ("claude-sonnet", 200_000),
+    ("claude-haiku", 200_000),
+    ("claude", 200_000),
+    ("gpt-oss", 131_072),
+    ("deepseek-v4", 1_000_000),
+    ("deepseek", 128_000),
+    ("kimi", 262_144),
+    ("llama-3.3", 131_072),
+    ("llama3.3", 131_072),
+    ("llama-3.1", 131_072),
+    ("llama3.1", 131_072),
+    ("llama3.2", 131_072),
+    ("llama3", 8_192),
+    ("llama-3", 8_192),
+    ("qwen3", 131_072),
+    ("qwen2.5", 32_768),
+    ("qwen", 32_768),
+    ("mistral-large", 128_000),
+    ("mistral", 32_768),
+    ("command-r", 128_000),
+    ("gemma", 8_192),
+    ("phi", 16_384),
+)
+#: Used for a hosted model not in the table.
+DEFAULT_HOSTED_WINDOW = 128_000
+#: Used for a local model not in the table (Ollama's own default is 2-4k).
+DEFAULT_LOCAL_WINDOW = 8_192
+#: Ollama allocates KV cache for the whole ``num_ctx``, so a table value (the
+#: model's trained maximum) is capped here unless the user sets the window.
+OLLAMA_DEFAULT_NUM_CTX_CAP = 32_768
+
+_SERVER_CTX_CACHE: Dict[str, tuple[float, int]] = {}
+
+
+def lookup_context_window(model_name: str) -> int | None:
+    """Window for ``model_name`` from :data:`CONTEXT_WINDOWS`, or None."""
+    lowered = model_name.lower()
+    for needle, window in CONTEXT_WINDOWS:
+        if needle in lowered:
+            return window
+    return None
+
+
+def probe_server_context(base_url: str, ttl: float = 300.0) -> int | None:
+    """Ask a llama.cpp-style server how large its context is (``GET /props``).
+
+    llama-server fixes the context at launch (``-c``) and ignores a per-request
+    value, so reading it is the equivalent of Ollama's ``num_ctx``. Returns
+    None when the server does not answer or does not report one.
+    """
+    root = base_url.rstrip("/")
+    if root.endswith("/v1"):
+        root = root[:-3]
+    cached = _SERVER_CTX_CACHE.get(root)
+    if cached and time.time() - cached[0] < ttl:
+        return cached[1] or None
+    found = 0
+    try:
+        resp = requests.get(f"{root}/props", timeout=2)
+        if resp.status_code == 200:
+            data = resp.json()
+            settings = data.get("default_generation_settings") or {}
+            found = int(settings.get("n_ctx") or (settings.get("params") or {}).get("n_ctx") or 0)
+    except Exception:
+        found = 0
+    _SERVER_CTX_CACHE[root] = (time.time(), found)
+    return found or None
+
+
 # Unified ModelClient (auto-selects backend)
 @dataclass
 class ModelClient:
@@ -1383,6 +1475,46 @@ class ModelClient:
     custom_model_url: str = ""
     custom_model_key: str = ""
     last_routed_model: str = field(default="", init=False)
+    #: config.yaml ``context_window``; 0 means work it out per model.
+    context_window_override: int = 0
+
+    def context_window(self, model_name: str | None = None) -> int:
+        """The context window, in tokens, of the model that answers.
+
+        Order: the ``context_window`` override; for llama.cpp/Strata, what the
+        server reports; the per-model table; a default (hosted 128k, local 8k).
+        The same number is sent to Ollama as ``num_ctx`` so what the agent
+        budgets for is what the server allocates.
+        """
+        if self.context_window_override > 0:
+            return int(self.context_window_override)
+        name = model_name or self.last_routed_model or self.model_name
+        if _is_llamacpp_model(name) or _is_strata_model(name):
+            server = _StrataBackend if _is_strata_model(name) else _LlamaCppBackend
+            probed = probe_server_context(server(model_name="probe").base_url)
+            if probed:
+                return probed
+        known = lookup_context_window(name)
+        if self._is_ollama_model(name):
+            return min(known, OLLAMA_DEFAULT_NUM_CTX_CAP) if known else DEFAULT_LOCAL_WINDOW
+        if _is_llamacpp_model(name) or _is_strata_model(name):
+            return known or DEFAULT_LOCAL_WINDOW
+        return known or DEFAULT_HOSTED_WINDOW
+
+    def _is_ollama_model(self, name: str) -> bool:
+        """True when ``name`` is served by the local Ollama backend."""
+        # Not _get_backend(): that builds the Ollama backend, which asks for the
+        # window, which would land back here.
+        if self.custom_model_url:
+            return False
+        prefixed = (
+            _is_commandcode_model, _is_openrouter_model, _is_deepseek_model,
+            _is_lmarena_model, _is_groq_model, _is_cerebras_model, _is_mistral_model,
+            _is_cohere_model, _is_pollinations_model, _is_gemini_model,
+            _is_cloudflare_model, _is_ollama_cloud_model, _is_llamacpp_model,
+            _is_strata_model, _is_anthropic_model,
+        )
+        return not any(is_other(name) for is_other in prefixed)
 
     def _route_model(self, messages: List[Dict[str, Any]]) -> str:
         """
@@ -1603,6 +1735,7 @@ class ModelClient:
             base_url=self.base_url,
             timeout=self.timeout,
             reasoning=self.reasoning,
+            num_ctx=self.context_window(selected_model),
         )
 
     def select_model(self, model_name: str) -> None:

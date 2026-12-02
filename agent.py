@@ -25,6 +25,7 @@ from core.turn import TurnResult
 from core.streaming_executor import StreamingToolExecutor
 from core.permissions import ToolPermissions, PermissionChecker
 from core import context as ctx
+from core.tokens import estimate_tokens
 
 
 
@@ -1305,7 +1306,7 @@ class Agent:
     # Filled by ask_with_reflection() / ask_best_of_n() for the UI to show.
     last_critiques: List[str] = field(default_factory=list)
     last_candidates: List[str] = field(default_factory=list)
-    # Rough token accounting (estimated as chars/4; no tokenizer shipped).
+    # Rough token accounting (estimated, see core/tokens.py; no tokenizer shipped).
     total_tokens_in: int = 0
     total_tokens_out: int = 0
     # Internal recursion guard for spawned subagents.
@@ -1329,6 +1330,9 @@ class Agent:
     # retrying once the cap is reached for this session.
     _compact_failures: int = field(default=0, repr=False)
     _compact_compaction_disabled: bool = field(default=False, repr=False)
+    # Rolling summary of compacted turns when persistent memory is off. With
+    # memory on, the summary lives in memory.rolling_summary instead.
+    session_summary: str = field(default="", repr=False)
     # Context techniques (see core/context.py). A tool result over this many
     # characters is written to disk and replaced by a preview and a path. 0
     # turns the whole family off, which keeps old behaviour for callers that
@@ -1527,8 +1531,14 @@ class Agent:
         self.history = system + rest
 
     # Context-window compression into persistent memory
-    def _summarize_messages(self, messages: List[Message], prior_summary: str) -> str:
-        """Ask the model to fold older turns into a concise running summary."""
+    def _summarize_messages(
+        self, messages: List[Message], prior_summary: str, fallback_to_prior: bool = True
+    ) -> str:
+        """Ask the model to fold older turns into a concise running summary.
+
+        With ``fallback_to_prior=False`` an empty reply gives "" instead of the
+        old summary, so a caller can tell the summary failed.
+        """
         transcript_parts: list[str] = []
         for msg in messages:
             role = msg.get("role", "?")
@@ -1548,20 +1558,62 @@ class Agent:
         response = self.model.chat([{"role": "user", "content": prompt}])
         # The reply holds a scratchpad and a summary. Only the summary is kept.
         summary = ctx.parse_summary(response.get("content") or "")
-        return summary or prior_summary
+        return summary or (prior_summary if fallback_to_prior else "")
+
+    # -- compaction ---------------------------------------------------------
+
+    def _prior_summary(self) -> str:
+        return self.memory.rolling_summary if self.memory else self.session_summary
+
+    def _store_summary(self, summary: str) -> None:
+        if self.memory:
+            self.memory.set_summary(summary)
+        else:
+            self.session_summary = summary
+
+    @staticmethod
+    def _clean_split(messages: List[Message], target: int) -> int:
+        """Index at which to cut ``messages`` so the kept tail starts clean.
+
+        A clean cut is at a ``user`` message that carries plain text, never a
+        tool result and never an assistant/tool message in the middle of a
+        turn, so the tail reads as the start of a conversation and no tool
+        call is separated from its result. Walks back from ``target``; 0 means
+        no clean cut exists (the whole history is one turn) and nothing should
+        be compacted.
+        """
+        index = max(0, min(target, len(messages) - 1))
+        while index > 0:
+            message = messages[index]
+            if message.get("role") == "user" and isinstance(message.get("content"), str):
+                return index
+            index -= 1
+        return 0
+
+    def _stop_auto_compaction(self, reason: str) -> str:
+        """Keep the old history and stop auto-compacting for this session."""
+        self._compact_compaction_disabled = True
+        return f"Compaction skipped: {reason} History kept; auto-compaction is off for this session."
 
     def compact(self, keep_recent: int = 10) -> str:
         """
-        Fold the oldest conversation turns into persistent memory's rolling
-        summary, then drop them from the live history. This is lossy
-        compression of the context window rather than outright deletion.
+        Fold the oldest conversation turns into a rolling summary, then drop
+        them from the live history. This is lossy compression of the context
+        window rather than outright deletion. The summary goes to persistent
+        memory when that is on, and is kept on the agent otherwise.
+
+        Safeguards: the cut is only made at a plain user message (see
+        ``_clean_split``); and if the summary is empty, or the result is not
+        smaller than what it replaced, the old history is kept untouched and
+        auto-compaction is switched off for the session.
         """
-        if not self.memory:
-            return "Persistent memory is not enabled; cannot compact into memory."
         system = self.history[0:1]
         rest = self.history[1:]
         if len(rest) <= keep_recent:
             return "History is already small; nothing to compact."
+        split = self._clean_split(rest, len(rest) - keep_recent)
+        if split <= 0:
+            return "No clean point to compact at (history is one unbroken turn); nothing compacted."
 
         pre_compact = self._fire_hook(
             "PreCompact", {"message_count": len(rest), "keep_recent": keep_recent}
@@ -1569,23 +1621,37 @@ class Agent:
         if pre_compact is not None and pre_compact.blocked:
             return f"Compaction blocked by PreCompact hook: {pre_compact.message}"
 
-        recent_start = self._safe_tail_start(rest, len(rest) - keep_recent)
-        old = rest[:recent_start]
-        recent = rest[recent_start:]
+        old = rest[:split]
+        recent = rest[split:]
         # Note which files the dropped messages had read, before they go. The
         # summary keeps the gist but loses the exact text, and the model's next
         # step is often an edit to one of those files.
         to_restore = ctx.read_files_to_restore(old)
-        new_summary = self._summarize_messages(old, self.memory.rolling_summary)
-        self.memory.set_summary(new_summary)
+        prior = self._prior_summary()
+        before = self.context_tokens() + estimate_tokens(prior)
+        new_summary = self._summarize_messages(old, prior, fallback_to_prior=False)
+        if not new_summary.strip():
+            return self._stop_auto_compaction("the model returned an empty summary.")
         restored = ctx.restoration_message(to_restore)
-        self.history = system + recent + ([restored] if restored else [])
+        new_history = system + recent + ([restored] if restored else [])
+        after = (
+            sum(self._message_tokens(m) for m in new_history) + estimate_tokens(new_summary)
+        )
+        if after >= before:
+            return self._stop_auto_compaction(
+                f"it would not shrink the context ({before} -> {after} tokens)."
+            )
+
+        self._store_summary(new_summary)
+        self.history = new_history
         # The prefix changed, so the provider's cache is cold and old tool
         # results can be cleared without cost on the next request.
         self._last_model_call_at = 0.0
         self._read_state.clear()
         self._fire_hook("PostCompact", {"compacted_messages": len(old)})
-        return f"Compacted {len(old)} older messages into persistent memory."
+        return (
+            f"Compacted {len(old)} older messages ({before} -> {after} tokens)."
+        )
 
     def _reactive_compact(self) -> bool:
         """Compact after the backend refused the request as too long.
@@ -1594,15 +1660,15 @@ class Agent:
         because the request already failed at the current size. Returns True
         when history actually shrank, so the caller knows a retry can help.
         """
-        if not self.memory or self._compact_compaction_disabled:
+        if self._compact_compaction_disabled:
             return False
-        before = self.context_tokens()
+        before = self.context_tokens() + estimate_tokens(self._prior_summary())
         try:
             self.compact(keep_recent=4)
         except Exception:
             self._compact_failures += 1
             return False
-        return self.context_tokens() < before
+        return self.context_tokens() + estimate_tokens(self._prior_summary()) < before
 
     def _maybe_compact(self) -> None:
         """Auto-compact at a safe point (between user turns) when context is full.
@@ -1621,7 +1687,7 @@ class Agent:
         that cap a model that always rejects the summary request would retry
         on every turn forever.
         """
-        if not self.memory or self._compact_compaction_disabled:
+        if self._compact_compaction_disabled:
             return
         if self.max_compact_failures and self._compact_failures >= self.max_compact_failures:
             self._compact_compaction_disabled = True
@@ -1652,19 +1718,21 @@ class Agent:
     def context_tokens(self) -> int:
         """Rough size of the live history, in tokens.
 
-        Same chars/4 estimate the rest of the project uses. Tool results and
+        Same estimate the rest of the project uses (core/tokens.py). Tool results and
         long file reads dominate, which is exactly why counting messages was
         the wrong trigger.
         """
+        return sum(self._message_tokens(message) for message in self.history)
+
+    def _message_tokens(self, message: Message) -> int:
         total = 0
-        for message in self.history:
-            content = message.get("content")
-            if isinstance(content, str):
-                total += self._estimate_tokens(content)
-            elif content is not None:
-                total += self._estimate_tokens(json.dumps(content, ensure_ascii=False))
-            for call in message.get("tool_calls") or ():
-                total += self._estimate_tokens(json.dumps(call, ensure_ascii=False))
+        content = message.get("content")
+        if isinstance(content, str):
+            total += self._estimate_tokens(content)
+        elif content is not None:
+            total += self._estimate_tokens(json.dumps(content, ensure_ascii=False))
+        for call in message.get("tool_calls") or ():
+            total += self._estimate_tokens(json.dumps(call, ensure_ascii=False))
         return total
 
     def context_percent(self) -> float:
@@ -1832,8 +1900,8 @@ class Agent:
         return f"Loop ended after {max_cycles} cycle(s) without a completion signal."
 
     def _estimate_tokens(self, text: str) -> int:
-        # No tokenizer is shipped; chars/4 is a rough, consistent proxy.
-        return max(0, len(text) // 4)
+        # No tokenizer is shipped; see core/tokens.py for the estimate.
+        return estimate_tokens(text)
 
     def _describe_mutation(self, name: str, arguments: dict) -> str:
         """Build a human-readable preview of a state-changing tool call."""
@@ -1892,6 +1960,7 @@ class Agent:
         """
         dropped = max(0, len(self.history) - 1)
         self.history = self.history[0:1]
+        self.session_summary = ""
         return dropped
 
     def generate_project_instructions(self, file_listing: str, snippets: str) -> str:
@@ -1966,6 +2035,12 @@ class Agent:
             memory_block = self.memory.render_for_prompt()
             if memory_block:
                 dynamic.append(memory_block)
+        elif self.session_summary:
+            dynamic.append(
+                "## Earlier in this conversation (summary)\n"
+                "Older turns were compacted to save context. What they covered:\n"
+                + self.session_summary
+            )
         working_block = self._render_working_memory()
         if working_block:
             dynamic.append(working_block)

@@ -1619,6 +1619,7 @@ def main(
         routing_mode=cfg.routing_mode,
         fast_model=cfg.fast_model,
         reasoning_model=cfg.reasoning_model,
+        context_window_override=cfg.context_window,
     )
     # `--model` names one model, so one model must run. Without this, relay
     # routing would keep answering with the configured fast_model and the
@@ -2909,7 +2910,7 @@ def main(
 
         if stripped == "/tokens" or stripped == "/cost":
             console.print(
-                f"[bold]Estimated tokens this session[/bold] (chars/4, no tokenizer shipped):\n"
+                f"[bold]Estimated tokens this session[/bold] (estimated, no tokenizer shipped):\n"
                 f"  in:  {agent.total_tokens_in:,}\n"
                 f"  out: {agent.total_tokens_out:,}\n"
                 f"  total: {agent.total_tokens_in + agent.total_tokens_out:,}"

@@ -200,6 +200,7 @@ def _build_agent() -> Agent:
             routing_mode=_shared["routing_mode"],
             fast_model=_shared["fast_model"],
             reasoning_model=_shared["reasoning_model"],
+            context_window_override=getattr(cfg, "context_window", 0),
         ),
         tools=_shared["tools"],
         skills=_shared["skills"],

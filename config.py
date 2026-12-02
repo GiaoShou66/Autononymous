@@ -74,6 +74,8 @@ class Config:
     env_passthrough: list[str] = field(default_factory=list)
     #: Web panel bind address. Loopback by default; 0.0.0.0 exposes the panel.
     web_host: str = "127.0.0.1"
+    #: Context window override in tokens; 0 = per-model table / server probe.
+    context_window: int = 0
     #: write_file/apply_patch refuse files the model has not read (core/edit_engine.py).
     require_read_before_edit: bool = True
     # Settable from /config (Claude Code style settings panel).
@@ -393,6 +395,7 @@ def load_config(
         or "127.0.0.1"
     )
 
+    context_window = max(0, _get_int(yaml_cfg, "context_window", "AI_AGENT_CONTEXT_WINDOW", 0))
     require_read_before_edit = _get_bool(
         yaml_cfg, "require_read_before_edit", "AI_AGENT_REQUIRE_READ_BEFORE_EDIT", True
     )
@@ -401,6 +404,7 @@ def load_config(
     set_require_read_before_edit(require_read_before_edit)
 
     return Config(
+        context_window=context_window,
         require_read_before_edit=require_read_before_edit,
         env_passthrough=env_passthrough,
         web_host=web_host,

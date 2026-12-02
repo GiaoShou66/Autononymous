@@ -404,6 +404,7 @@ def build_agent(cwd: Path, mcp_servers: Dict[str, Dict[str, Any]]) -> Any:
         routing_mode=cfg.routing_mode,
         fast_model=cfg.fast_model,
         reasoning_model=cfg.reasoning_model,
+        context_window_override=cfg.context_window,
     )
     memory_path = cfg.memory_path or (cfg.project_root / ".agent_memory.json")
     # The editor opens projects without asking, so a project's hooks must not
