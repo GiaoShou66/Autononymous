@@ -210,6 +210,9 @@ daemon_host: "127.0.0.1"
 daemon_port: 8766
 daemon_max_sessions: 8
 daemon_approval_timeout: 300
+# true: the web panel and the ACP server run their sessions in the daemon (start
+# it first), so cli.py --connect --session <id> can join the same conversation.
+daemon_connect: false
 # Environment variables that child processes (run_command, background jobs,
 # hooks, run_python) may inherit even though their names look secret. Anything
 # matching TOKEN|SECRET|PASSWORD|KEY|CREDENTIAL is otherwise removed.

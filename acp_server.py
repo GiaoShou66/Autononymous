@@ -389,6 +389,12 @@ def build_agent(cwd: Path, mcp_servers: Dict[str, Dict[str, Any]]) -> Any:
     # asking, and a project's config could start arbitrary MCP commands.
     config_path = Path(os.environ.get("AI_AGENT_CONFIG") or INSTALL_DIR / "config.yaml")
     cfg = load_config(config_path=config_path, project_root=cwd)
+    if cfg.daemon_connect:
+        # The session lives in the daemon; the editor's MCP servers are not
+        # forwarded (the daemon starts its own from config.yaml).
+        from core.remote import RemoteAgent
+
+        return RemoteAgent.connect(cwd)
     servers = dict(cfg.mcp_servers)
     servers.update(mcp_servers)
     tools = ProjectTools(
@@ -955,8 +961,25 @@ class AcpServer:
         def on_question(_questions: List[Dict[str, Any]]) -> str:
             return "ask_user_question is not available in the editor. Ask in your reply instead."
 
+        on_tool_call = None
+        if getattr(agent, "remote", False):
+            counter = itertools.count(1)
+
+            def on_tool_call(name: str, arguments: Dict[str, Any], _detail: str = "") -> None:
+                arguments = arguments if isinstance(arguments, dict) else {}
+                self.update(session.id, {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": f"remote-{next(counter)}-{uuid.uuid4().hex[:6]}",
+                    "title": tool_title(name, arguments),
+                    "kind": tool_kind(name),
+                    "status": "completed",
+                    "rawInput": arguments,
+                    "locations": tool_locations(arguments, session.cwd),
+                })
+
         result = agent.ask_turn(
             text,
+            on_tool_call=on_tool_call,
             on_approval=lambda action, detail: self._approve(session, action, detail),
             on_token=on_token,
             on_ask_question=on_question,
@@ -1052,6 +1075,8 @@ class AcpServer:
     def _instrument(self, session: Session) -> None:
         """Wrap the agent's tool runner so each call shows up in the editor."""
         agent = session.agent
+        if getattr(agent, "remote", False):
+            return  # tools run in the daemon; on_prompt reports its tool_use events
         original = agent._execute_tool
         counter = itertools.count(1)
 

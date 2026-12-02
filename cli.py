@@ -1545,6 +1545,43 @@ def _run_headless_cli(agent, session_store, prompt, output_format, schema, out, 
                 pass
 
 
+def _run_connected(project_root, session_id, headless, prompt, output_format, schema, out) -> int:
+    """`cli.py --connect`: talk to the daemon instead of building a local agent."""
+    from core.daemon import DaemonClient
+    from core.remote import RemoteAgent, run_remote_repl
+
+    try:
+        client = DaemonClient()
+        remote = RemoteAgent.connect(project_root, session_id=session_id, client=client)
+    except Exception as exc:
+        sys.stdout = out
+        sys.stderr.write(
+            f"Error: cannot reach the daemon ({exc}). Start it with: python daemon.py\n"
+        )
+        return 1
+    if headless:
+        from core import headless as _headless
+
+        try:
+            return _headless.run_headless(remote, prompt, output_format=output_format, schema=schema,
+                                          out=out, session_id=remote.session_id)
+        finally:
+            sys.stdout = out
+
+    def read_line():
+        try:
+            return input()
+        except EOFError:
+            return None
+
+    def write(text: str) -> None:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
+    run_remote_repl(client, remote.session_id, read_line, write)
+    return 0
+
+
 @app.command()
 def main(
     project_path: Optional[Path] = typer.Option(
@@ -1564,6 +1601,17 @@ def main(
         "text",
         "--output-format",
         help="Headless output: text, json (one result object) or stream-json (NDJSON events).",
+    ),
+    connect: bool = typer.Option(
+        False,
+        "--connect",
+        help="Use the running daemon (python daemon.py) instead of a local agent: "
+        "a plain session client, or with -p one headless turn.",
+    ),
+    daemon_session: Optional[str] = typer.Option(
+        None,
+        "--session",
+        help="With --connect: attach to this daemon session id (shared with other clients).",
     ),
     json_schema: Optional[Path] = typer.Option(
         None,
@@ -1682,6 +1730,12 @@ def main(
     if reasoning is not None:
         cfg.reasoning_enabled = reasoning
     cfg.include_ignored_files = include_ignored_files
+
+    if connect or daemon_session:
+        raise typer.Exit(code=_run_connected(
+            cfg.project_root, daemon_session or "", headless, headless_prompt, output_format,
+            headless_schema, headless_out,
+        ))
 
     tools = ProjectTools(
         project_root=cfg.project_root,

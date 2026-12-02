@@ -79,6 +79,8 @@ class Config:
     daemon_port: int = 8766
     daemon_max_sessions: int = 8
     daemon_approval_timeout: int = 300
+    #: Web panel and ACP server run their sessions in the daemon instead of in-process.
+    daemon_connect: bool = False
     #: Verification (verify.py): roll back edits that break a parseable file.
     verify_rollback: bool = True
     #: Memory: MEMORY.md index + topic files (memory.py); memory_dir "" = <project>/.agent/memory.
@@ -559,6 +561,7 @@ def load_config(
         daemon_approval_timeout=_get_int(
             yaml_cfg, "daemon_approval_timeout", "AI_AGENT_DAEMON_APPROVAL_TIMEOUT", 300
         ),
+        daemon_connect=_get_bool(yaml_cfg, "daemon_connect", "AI_AGENT_DAEMON_CONNECT", False),
         permission_mode=permission_mode,
         auto_use_skills=_get_bool(yaml_cfg, "auto_use_skills", "AI_AGENT_AUTO_SKILLS", True),
         typing_animation=_get_bool(yaml_cfg, "typing_animation", "AI_AGENT_TYPING", True),

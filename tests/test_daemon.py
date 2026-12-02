@@ -212,7 +212,8 @@ def test_dispatcher_session_lifecycle(manager, tmp_path):
     created = rpc(d, "session/new", cwd=str(tmp_path))["result"]
     sid = created["sessionId"]
     assert created["cwd"] == str(tmp_path.resolve())
-    assert rpc(d, "session/send", sessionId=sid, text="hi")["result"] == {"accepted": "followup"}
+    sent = rpc(d, "session/send", sessionId=sid, text="hi")["result"]
+    assert sent["accepted"] == "followup" and sent["messageId"] and sent["seq"] == 0
     session = manager.get(sid)
     assert wait_for(lambda: "idle" in types(session))
     events = rpc(d, "session/events", sessionId=sid, since=0)["result"]["events"]
@@ -303,7 +304,7 @@ def test_http_client_rpc_and_sse_events(http_daemon, tmp_path):
     port = http_daemon.server_address[1]
     client = daemon.DaemonClient("127.0.0.1", port, "secret-token", timeout=5)
     sid = client.call("session/new", cwd=str(tmp_path))["sessionId"]
-    assert client.call("session/send", sessionId=sid, text="hi") == {"accepted": "followup"}
+    assert client.call("session/send", sessionId=sid, text="hi")["accepted"] == "followup"
     seen = []
     for event in client.events(sid, since=0, timeout=5):
         seen.append(event["type"])

@@ -132,8 +132,29 @@ Messages sent while a turn runs:
 When a tool needs approval the turn sends `approval_request` and waits
 `daemon_approval_timeout` (300) seconds for `session/approve`; no answer means
 refused. At most `daemon_max_sessions` (8) sessions run at once. Untrusted
-project hooks stay off. The CLI, web panel and ACP server still run their own
-agents; they do not connect to the daemon yet.
+project hooks stay off. Extra RPCs for clients: `session/state` (history,
+tasks, mode, plan mode, model), `session/update` (the same, plus `model`,
+`routingMode`, `fastModel`, `reasoningModel`; history and tasks only between
+turns), `session/command {name: clear|compact|tasks|models}`, and
+`session/events` with `wait` (seconds, up to 30) to long-poll.
+
+**Front ends as clients.** Start the daemon first, then:
+
+- `python cli.py --connect` opens a plain session client: what you type while a
+  turn runs steers it, what you type while idle is the next message, `/yes` and
+  `/no` answer an approval, `/session` prints the id, `/quit` leaves the session
+  running. `--session ID` joins an existing session instead of starting one.
+  `cli.py --connect -p "..."` runs one headless turn in the daemon.
+- `daemon_connect: true` makes the web panel and the ACP server run every
+  conversation in the daemon (`core.remote.RemoteAgent`). Each one is a daemon
+  session, so `cli.py --connect --session <id>` (ids from `session/list`) can
+  join a conversation started in the browser or the editor.
+
+What a connected front end cannot do: anything that needs the agent in its own
+process. The full REPL commands, the web panel's memory and change list,
+image description, the `/autonomous` wrappers and the editor's own MCP servers
+are not available through the daemon, and ACP lists tool calls by name and
+arguments, without their output or diffs.
 
 ### Web Panel (`web/server.py`)
 
@@ -508,7 +529,7 @@ Everything lives in `config.yaml`. Key sections:
   `enable_loops`, `enable_task_decomposition`, `enable_self_correction`,
   `enable_streaming`, plus their `max_*` / timeout counterparts
 - **Security**: `web_host`, `env_passthrough` (see [Security](#security))
-- **Daemon**: `daemon_host`, `daemon_port`, `daemon_max_sessions`, `daemon_approval_timeout`
+- **Daemon**: `daemon_host`, `daemon_port`, `daemon_max_sessions`, `daemon_approval_timeout`, `daemon_connect`
   (see [Daemon](#daemon-daemonpy))
 - **Editing & sessions**: `require_read_before_edit`, `checkpoints`, `checkpoint_dir`,
   `checkpoint_timeout`, `context_window`, `loop_detection`, `loop_tool_repeat`,
@@ -546,6 +567,7 @@ Autononymous/
 ├── core/subagents.py, worktree.py  # Background subagents, git worktree isolation
 ├── core/tool_search.py             # BM25 tool discovery (search_tools / load_tools)
 ├── core/headless.py                # cli.py -p: one prompt, text/json/stream-json, --json-schema
+├── core/remote.py                  # RemoteAgent + cli.py --connect client for the daemon
 ├── core/rules.py                   # Instruction files, @imports, .agent/rules path rules
 ├── core/lsp.py                     # Minimal LSP client for get_diagnostics
 ├── skills/                         # Bundled skill definitions

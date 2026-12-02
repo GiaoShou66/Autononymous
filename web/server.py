@@ -184,7 +184,14 @@ _shared: dict = {}
 
 def _new_agent() -> Agent:
     """Build an Agent for one conversation on top of the shared resources."""
-    new = _build_agent()
+    if getattr(cfg, "daemon_connect", False):
+        # daemon_connect: the conversation runs in the daemon (python daemon.py),
+        # where cli.py --connect --session <id> can join it.
+        from core.remote import RemoteAgent
+
+        new = RemoteAgent.connect(cfg.project_root)
+    else:
+        new = _build_agent()
     # Honour cfg.permission_mode like the CLI does. The web panel used to ignore
     # it, so "plan" and "default" (ask before edits) had no effect here.
     mode = getattr(cfg, "permission_mode", "accept-edits")
@@ -888,7 +895,9 @@ def get_skills():
 def get_memory():
     """Get agent memory"""
     agent = _request_session()["agent"]
-    
+    if getattr(agent, "memory", None) is None:
+        return jsonify({'lessons': [], 'rolling_summary': '', 'remote': True})
+
     try:
         return jsonify({
             'lessons': agent.memory.lessons,
@@ -901,7 +910,9 @@ def get_memory():
 def get_changes():
     """Get file changes made by agent"""
     agent = _request_session()["agent"]
-    
+    if getattr(agent.tools, "changes", None) is None:
+        return jsonify({'changes': [], 'remote': True})
+
     try:
         changes = [
             {

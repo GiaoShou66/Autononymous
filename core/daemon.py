@@ -41,7 +41,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, TextIO
+from typing import Any, Callable, Dict, Iterator, List, Optional, TextIO, Tuple
 from urllib.parse import parse_qs, urlparse
 
 PROTOCOL_VERSION = 1
@@ -89,7 +89,7 @@ class DaemonSession:
         self.events: List[Dict[str, Any]] = []
         self._first_seq = 0
         self._cond = threading.Condition()
-        self._inbox: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._inbox: "queue.Queue[Optional[Tuple[str, str]]]" = queue.Queue()
         self._approvals: Dict[str, Dict[str, Any]] = {}
         self._closed = False
         self._listeners: List[Callable[[Dict[str, Any]], None]] = []
@@ -133,17 +133,89 @@ class DaemonSession:
     # -- messages
     def send(self, text: str, mode: str = "followup") -> str:
         """Queue ``text``; returns how it was taken: "steer" or "followup"."""
+        return self.submit(text, mode)["accepted"]
+
+    def submit(self, text: str, mode: str = "followup") -> Dict[str, Any]:
+        """Queue ``text``: ``{"accepted": "steer"|"followup", "messageId", "seq"}``.
+
+        ``turn_start`` / ``turn_end`` events of a follow-up carry its
+        ``messageId``, so a client can follow its own turn among others.
+        """
         if self._closed:
             raise RpcError(INVALID_REQUEST, f"session {self.id} is closed")
         if mode not in ("followup", "steer"):
             raise RpcError(INVALID_PARAMS, "mode must be 'followup' or 'steer'")
+        message_id = uuid.uuid4().hex[:12]
         if mode == "steer" and self.status == "running":
             self.agent.steer(text)
-            self.emit({"type": "steer_queued", "text": text})
-            return "steer"
-        self._inbox.put(text)
-        self.emit({"type": "followup_queued", "text": text})
-        return "followup"
+            event = self.emit({"type": "steer_queued", "text": text, "messageId": message_id})
+            return {"accepted": "steer", "messageId": message_id, "seq": event["seq"]}
+        self._inbox.put((message_id, text))
+        event = self.emit({"type": "followup_queued", "text": text, "messageId": message_id})
+        return {"accepted": "followup", "messageId": message_id, "seq": event["seq"]}
+
+    # -- state shared with remote clients (core/remote.py)
+    def state(self) -> Dict[str, Any]:
+        agent = self.agent
+        model = getattr(agent, "model", None)
+        modes = agent.available_modes() if hasattr(agent, "available_modes") else []
+        return {
+            **self.describe(),
+            "history": list(getattr(agent, "history", []) or []),
+            "tasks": list(getattr(agent, "tasks", []) or []),
+            "mode": getattr(agent, "mode", ""),
+            "availableModes": list(modes),
+            "planMode": bool(getattr(agent, "plan_mode", False)),
+            "requireApproval": bool(getattr(agent, "require_approval", False)),
+            "model": {
+                key: getattr(model, key, "") or ""
+                for key in ("model_name", "routing_mode", "fast_model", "reasoning_model")
+            },
+        }
+
+    def update(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        agent = self.agent
+        if ("history" in params or "tasks" in params) and self.status == "running":
+            raise RpcError(INVALID_REQUEST, "session is busy; history and tasks change only between turns")
+        if "history" in params:
+            if not isinstance(params["history"], list):
+                raise RpcError(INVALID_PARAMS, "history must be a list")
+            agent.history = list(params["history"])
+        if "tasks" in params:
+            agent.tasks = list(params["tasks"] or [])
+        if "mode" in params:
+            if hasattr(agent, "set_mode"):
+                agent.set_mode(str(params["mode"]))
+            else:
+                agent.mode = str(params["mode"])
+        if "planMode" in params:
+            agent.plan_mode = bool(params["planMode"])
+        if "requireApproval" in params:
+            agent.require_approval = bool(params["requireApproval"])
+        model = getattr(agent, "model", None)
+        if model is not None:
+            if params.get("model"):
+                model.select_model(str(params["model"]))
+            for key, attr in (("routingMode", "routing_mode"), ("fastModel", "fast_model"),
+                              ("reasoningModel", "reasoning_model")):
+                if key in params:
+                    setattr(model, attr, params[key])
+        return self.state()
+
+    def command(self, name: str) -> Any:
+        if name in ("clear", "compact") and self.status == "running":
+            raise RpcError(INVALID_REQUEST, "session is busy")
+        if name == "clear":
+            return self.agent.clear_history()
+        if name == "compact":
+            return str(self.agent.compact())
+        if name == "tasks":
+            return self.agent.render_tasks()
+        if name == "models":
+            model = getattr(self.agent, "model", None)
+            lister = getattr(model, "list_available_models", None)
+            return lister() if callable(lister) else []
+        raise RpcError(INVALID_PARAMS, f"unknown command: {name}")
 
     def approve(self, request_id: str, allow: bool) -> bool:
         with self._cond:
@@ -178,11 +250,12 @@ class DaemonSession:
 
     def _run(self) -> None:
         while True:
-            text = self._inbox.get()
-            if text is None or self._closed:
+            item = self._inbox.get()
+            if item is None or self._closed:
                 return
+            message_id, text = item
             self.status = "running"
-            self.emit({"type": "turn_start", "text": text})
+            self.emit({"type": "turn_start", "text": text, "messageId": message_id})
             try:
                 result = self.agent.ask_turn(
                     text,
@@ -196,17 +269,20 @@ class DaemonSession:
                 self.agent.last_turn = result
                 self.emit({
                     "type": "turn_end",
+                    "messageId": message_id,
                     "text": getattr(result, "text", ""),
                     "stopReason": getattr(result, "stop_reason", "final"),
                     "turns": getattr(result, "turns", 0),
                     "toolCalls": getattr(result, "tool_calls", 0),
                 })
             except Exception as exc:  # a crashed turn must not kill the session
-                self.emit({"type": "turn_end", "text": f"Error: {exc}", "stopReason": "error"})
+                self.emit({"type": "turn_end", "messageId": message_id, "text": f"Error: {exc}",
+                           "stopReason": "error"})
             # Steering that came after the last tool batch was never seen.
             for late in self.agent.pop_steering():
-                self._inbox.put(late)
-                self.emit({"type": "followup_queued", "text": late, "fromSteer": True})
+                late_id = uuid.uuid4().hex[:12]
+                self._inbox.put((late_id, late))
+                self.emit({"type": "followup_queued", "text": late, "messageId": late_id, "fromSteer": True})
             if self._inbox.empty():
                 self.status = "idle"
                 self.emit({"type": "idle"})
@@ -288,15 +364,25 @@ class Dispatcher:
             text = params.get("text")
             if not isinstance(text, str) or not text.strip():
                 raise RpcError(INVALID_PARAMS, "text must be a non-empty string")
-            taken = m.get(params.get("sessionId")).send(text, str(params.get("mode") or "followup"))
-            return {"accepted": taken}
+            return m.get(params.get("sessionId")).submit(text, str(params.get("mode") or "followup"))
         if method == "session/approve":
             ok = m.get(params.get("sessionId")).approve(str(params.get("requestId") or ""), bool(params.get("allow")))
             if not ok:
                 raise RpcError(INVALID_PARAMS, "no pending approval with that requestId")
             return {"ok": True}
         if method == "session/events":
-            return {"events": m.get(params.get("sessionId")).events_since(int(params.get("since") or 0))}
+            # "wait" > 0 long-polls: block up to that many seconds (max 30) for a new event.
+            session = m.get(params.get("sessionId"))
+            since = int(params.get("since") or 0)
+            wait = min(30.0, max(0.0, float(params.get("wait") or 0)))
+            events = session.wait_events(since, wait) if wait else session.events_since(since)
+            return {"events": events}
+        if method == "session/state":
+            return m.get(params.get("sessionId")).state()
+        if method == "session/update":
+            return m.get(params.get("sessionId")).update(params)
+        if method == "session/command":
+            return {"result": m.get(params.get("sessionId")).command(str(params.get("name") or ""))}
         if method == "session/close":
             m.close(str(params.get("sessionId") or ""))
             return {"ok": True}
