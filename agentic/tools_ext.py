@@ -33,6 +33,12 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from agentic.base import cosine, truncate
+from core.safe_env import sanitized_env
+
+
+def _child_env() -> Dict[str, str]:
+    """Environment for ``run_python`` children: no API keys or private keys."""
+    return sanitized_env({"PYTHONIOENCODING": "utf-8"})
 
 
 # ---------------------------------------------------------------------------
@@ -134,7 +140,7 @@ class CodeInterpreter:
                 text=True,
                 encoding="utf-8",
                 cwd=self.cwd,
-                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                env=_child_env(),
             )
             return True
         except OSError:
@@ -215,7 +221,7 @@ class CodeInterpreter:
                 timeout=self.timeout,
                 encoding="utf-8",
                 cwd=self.cwd,
-                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                env=_child_env(),
             )
         except subprocess.TimeoutExpired:
             return CodeResult(False, f"Timed out after {self.timeout:.0f}s.", None,

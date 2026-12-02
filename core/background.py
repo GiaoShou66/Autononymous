@@ -140,10 +140,13 @@ class BackgroundJobs:
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             kwargs["start_new_session"] = True
+        from core.safe_env import sanitized_env
+
         process = subprocess.Popen(
             command,
             shell=True,
             cwd=str(cwd),
+            env=sanitized_env(),
             stdin=subprocess.DEVNULL,  # non-interactive, like Claude Code's Bash
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

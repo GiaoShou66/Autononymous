@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Optional
 
 import os
+import re
 import yaml
 
 try:
@@ -67,6 +68,12 @@ class Config:
     lmarena_api_key: str = ""
     custom_model_url: str = ""
     custom_model_key: str = ""
+    #: Env var names children (run_command, jobs, hooks) may inherit even though
+    #: they look secret. Everything matching TOKEN|SECRET|PASSWORD|KEY|CREDENTIAL
+    #: is otherwise stripped. See core/safe_env.py.
+    env_passthrough: list[str] = field(default_factory=list)
+    #: Web panel bind address. Loopback by default; 0.0.0.0 exposes the panel.
+    web_host: str = "127.0.0.1"
     # Settable from /config (Claude Code style settings panel).
     permission_mode: str = DEFAULT_PERMISSION_MODE
     auto_use_skills: bool = True
@@ -370,7 +377,23 @@ def load_config(
     if permission_mode not in PERMISSION_MODES:
         permission_mode = DEFAULT_PERMISSION_MODE
 
+    raw_passthrough = yaml_cfg.get("env_passthrough") or []
+    if isinstance(raw_passthrough, str):
+        raw_passthrough = [part for part in re.split(r"[,\s]+", raw_passthrough) if part]
+    env_passthrough = [str(name).strip() for name in raw_passthrough if str(name).strip()]
+    from core.safe_env import set_passthrough
+
+    set_passthrough(env_passthrough)
+
+    web_host = (
+        os.environ.get("AI_AGENT_WEB_HOST", "").strip()
+        or str(yaml_cfg.get("web_host") or "").strip()
+        or "127.0.0.1"
+    )
+
     return Config(
+        env_passthrough=env_passthrough,
+        web_host=web_host,
         permission_mode=permission_mode,
         auto_use_skills=_get_bool(yaml_cfg, "auto_use_skills", "AI_AGENT_AUTO_SKILLS", True),
         typing_animation=_get_bool(yaml_cfg, "typing_animation", "AI_AGENT_TYPING", True),

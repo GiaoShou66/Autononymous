@@ -154,7 +154,9 @@ class HookManager:
         if self.transcript_path:
             body["transcript_path"] = self.transcript_path
         stdin_text = json.dumps(body, ensure_ascii=False, default=str)
-        env = {**os.environ, "AGENT_PROJECT_DIR": str(self.cwd)}
+        from core.safe_env import sanitized_env
+
+        env = sanitized_env({"AGENT_PROJECT_DIR": str(self.cwd)})
 
         for hook in self.hooks.get(event, []):
             if tool_name and not self._matches(hook["matcher"], tool_name):

@@ -412,27 +412,62 @@ class ProjectTools:
                     return f"Successfully restored {entry.path} to previous version."
         return "No recent changes with available backup (.bak) found to undo."
 
+    def _run_git(self, *args: str, timeout: int | None = None) -> tuple[int, str]:
+        """Run ``git <args>`` as an argument list with ``shell=False``.
+
+        Model-supplied values (paths, commit messages) are passed as single
+        argv entries, so ``;``, ``$(...)`` and quotes in them are inert. Never
+        build a git command string and hand it to a shell.
+        """
+        import subprocess
+
+        from core.safe_env import sanitized_env
+
+        try:
+            proc = subprocess.run(
+                ["git", *args],
+                cwd=str(self.project_root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout or self.command_timeout,
+                stdin=subprocess.DEVNULL,
+                shell=False,
+                env=sanitized_env({"GIT_TERMINAL_PROMPT": "0"}),
+            )
+        except FileNotFoundError:
+            return 127, "Error: git is not installed or not on PATH."
+        except subprocess.TimeoutExpired:
+            return 124, "Error: git timed out."
+        except OSError as exc:
+            return 1, f"Error running git: {exc}"
+        output = (proc.stdout or "") + (proc.stderr or "")
+        return proc.returncode, output.strip()
+
     def git_status(self) -> str:
         """Get git repository status."""
-        return self.run_command("git status --short -b")
+        _, output = self._run_git("status", "--short", "-b")
+        return output
 
     def git_diff(self, file_path: str | None = None, staged: bool = False) -> str:
         """Get git diff for the repo or a specific file."""
-        cmd = "git diff"
+        args = ["diff"]
         if staged:
-            cmd += " --cached"
+            args.append("--cached")
         if file_path:
-            cmd += f" -- {file_path}"
-        output = self.run_command(cmd)
+            # "--" ends option parsing so a path like "--output=x" is a path.
+            args += ["--", file_path]
+        _, output = self._run_git(*args)
         return output if output else "No git diff."
 
     def git_commit(self, message: str, add_all: bool = True) -> str:
         """Stage files and create a git commit."""
         if add_all:
-            add_res = self.run_command("git add -A")
-            if "Error" in add_res:
+            code, add_res = self._run_git("add", "-A")
+            if code != 0:
                 return f"Git add failed: {add_res}"
-        res = self.run_command(f'git commit -m "{message}"')
+        _, res = self._run_git("commit", "-m", message)
         return res
 
     def validate_syntax(self, path: str) -> str:
