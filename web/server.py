@@ -214,6 +214,8 @@ def _build_agent() -> Agent:
         memory=_shared["memory"],
         compact_threshold=cfg.compact_threshold,
         loop_detection=getattr(cfg, "loop_detection", True),
+        subagent_max_concurrent=getattr(cfg, "subagent_max_concurrent", 4),
+        subagent_max_depth=getattr(cfg, "subagent_max_depth", 2),
         loop_tool_repeat=getattr(cfg, "loop_tool_repeat", 5),
         loop_llm_check=getattr(cfg, "loop_llm_check", False),
         loop_check_model=getattr(cfg, "loop_check_model", ""),

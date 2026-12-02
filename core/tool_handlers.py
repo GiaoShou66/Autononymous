@@ -313,10 +313,38 @@ def spawn_agent(agent: Any, arguments: Dict[str, Any]) -> str:
     # A subagent starts with no memory of this conversation. A task that says
     # "based on your findings" points at context it cannot see, so refuse it
     # here and let the model rewrite it, instead of running a doomed subagent.
-    refusal = check_delegated_task(task)
+    resume_from = str(arguments.get("resume_from") or "").strip()
+    refusal = None if resume_from else check_delegated_task(task)
     if refusal:
         return refusal
-    return agent.spawn_subagent(task, mode=arguments.get("mode"))
+    background = arguments.get("run_in_background")
+    return agent.spawn_subagent(
+        task,
+        mode=arguments.get("mode"),
+        background=True if background is None else bool(background),
+        isolation=str(arguments.get("isolation") or "none"),
+        resume_from=resume_from,
+    )
+
+
+def agent_result(agent: Any, arguments: Dict[str, Any]) -> str:
+    run_id = str(arguments.get("id") or "").strip()
+    if not run_id:
+        return "agent_result needs the subagent id."
+    try:
+        timeout = float(arguments.get("timeout") or 120)
+    except (TypeError, ValueError):
+        timeout = 120.0
+    return agent.subagents.result(run_id, wait=bool(arguments.get("wait")), timeout=min(timeout, 600))
+
+
+def apply_agent(agent: Any, arguments: Dict[str, Any]) -> str:
+    run_id = str(arguments.get("id") or "").strip()
+    if not run_id:
+        return "apply_agent needs the subagent id."
+    return agent.subagents.apply(
+        run_id, agent.tools.project_root, discard=bool(arguments.get("discard"))
+    )
 
 
 def ask_user_question(agent: Any, arguments: Dict[str, Any]) -> str:
@@ -376,6 +404,8 @@ HANDLERS = {
     "list_tasks": list_tasks,
     # -- agents --------------------------------------------------------
     "spawn_agent": spawn_agent,
+    "agent_result": agent_result,
+    "apply_agent": apply_agent,
     "ask_user_question": ask_user_question,
     # -- skills --------------------------------------------------------
     "list_skill_files": list_skill_files,

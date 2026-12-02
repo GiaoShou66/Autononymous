@@ -118,7 +118,13 @@ TOOL_META: Dict[str, Dict[str, Any]] = {
     ),
     "list_tasks": dict(READ, search_hint="show the current task list"),
     # -- agents ---------------------------------------------------------
-    "spawn_agent": dict(WRITE, search_hint="delegate a task to a subagent"),
+    "spawn_agent": dict(
+        WRITE, search_hint="delegate a task to a subagent, in the background or a git worktree"
+    ),
+    "agent_result": dict(READ, search_hint="get or wait for a background subagent's answer"),
+    "apply_agent": dict(
+        WRITE, search_hint="merge a worktree subagent's changes into the project, or discard them"
+    ),
     "ask_user_question": dict(
         READ_STATEFUL,
         requires_user_interaction=True,

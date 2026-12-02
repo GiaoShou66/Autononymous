@@ -114,6 +114,11 @@ compact_threshold: 40
 # seconds to sleep between cycles (0 = run back-to-back).
 loop_max_cycles: 10
 loop_interval_seconds: 0
+# Subagents. spawn_agent runs in the background by default and can use its own
+# git worktree (isolation: worktree) whose diff is merged back with apply_agent.
+subagents:
+  max_concurrent: 4   # background subagents running at once
+  max_depth: 2        # subagents spawning subagents
 # Checkpoints. Before every batch of file-changing tool calls the project is
 # snapshotted into a private git repo under checkpoint_dir (default
 # ~/.autononymous/history/<project>), never touching your own .git. /undo steps

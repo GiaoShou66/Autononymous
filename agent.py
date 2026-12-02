@@ -27,6 +27,7 @@ from core.permissions import ToolPermissions, PermissionChecker
 from core import context as ctx
 from core.tokens import estimate_tokens
 from core.turn import BadToolArguments
+from core.subagents import SubagentManager
 from core.loop_detection import LoopDetector, LoopSignal, StreamLoopDetected, make_llm_check
 
 
@@ -931,8 +932,61 @@ TOOL_SCHEMAS = [
                         "type": "string",
                         "description": "Optional mode for the subagent (e.g. reviewer, coder).",
                     },
+                    "run_in_background": {
+                        "type": "boolean",
+                        "description": (
+                            "Default true: return at once with an id and keep working; "
+                            "you are told when it finishes. False waits for the answer."
+                        ),
+                    },
+                    "isolation": {
+                        "type": "string",
+                        "enum": ["none", "worktree"],
+                        "description": (
+                            "'worktree' runs the subagent in its own git worktree; its "
+                            "result includes a diff and apply_agent merges it back."
+                        ),
+                    },
+                    "resume_from": {
+                        "type": "string",
+                        "description": "Id of an earlier subagent to continue, with its history.",
+                    },
                 },
                 "required": ["task"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "agent_result",
+            "description": "Get the answer of a background subagent, optionally waiting for it.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "The subagent id."},
+                    "wait": {"type": "boolean", "description": "Block until it finishes."},
+                    "timeout": {"type": "number", "description": "Seconds to wait (default 120)."},
+                },
+                "required": ["id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "apply_agent",
+            "description": (
+                "Merge the changes a worktree subagent made into the project, or throw "
+                "them away with discard=true."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "The subagent id."},
+                    "discard": {"type": "boolean", "description": "Delete the worktree without merging."},
+                },
+                "required": ["id"],
             },
         },
     },
@@ -1355,6 +1409,10 @@ class Agent:
     # True while a /loop or /autonomous run is driving the agent with nobody at
     # the keyboard: a detected loop then nudges the model instead of asking.
     unattended: bool = field(default=False, repr=False)
+    # Subagent caps (config: subagents.max_concurrent / subagents.max_depth).
+    subagent_max_concurrent: int = 4
+    subagent_max_depth: int = 2
+    _subagents: Optional[Any] = field(default=None, repr=False)
     _loop_detector: Optional[Any] = field(default=None, repr=False)
     # Most nudges one turn will send before giving up on a loop.
     max_loop_nudges: int = 3
@@ -1845,12 +1903,31 @@ class Agent:
         )
 
     # Subagent delegation (Claude Code-style Task tool)
-    def spawn_subagent(self, task: str, mode: Optional[str] = None) -> str:
-        if self.depth >= 2:
-            return "Subagent depth limit reached; run this step directly instead."
+    @property
+    def subagents(self) -> SubagentManager:
+        """Background subagent runs started by this agent."""
+        if self._subagents is None:
+            self._subagents = SubagentManager(
+                max_concurrent=self.subagent_max_concurrent,
+                max_depth=self.subagent_max_depth,
+            )
+        return self._subagents
+
+    def _make_child(self, mode: Optional[str], workdir: Optional[Path] = None) -> "Agent":
+        """Build a subagent no looser than this agent (plan mode, approval)."""
+        tools = self.tools
+        if workdir is not None:
+            # Its own file tools, rooted in the worktree; checkpoints would only
+            # snapshot a copy that is about to be thrown away or diffed.
+            tools = ProjectTools(
+                project_root=Path(workdir),
+                command_timeout=self.tools.command_timeout,
+                include_ignored_files=self.tools.include_ignored_files,
+                restrict_to_project=True,
+            )
         child = Agent(
             model=self.model,
-            tools=self.tools,
+            tools=tools,
             skills=self.skills,
             mode=mode or self.mode,
             max_context_turns=self.max_context_turns,
@@ -1867,17 +1944,54 @@ class Agent:
             # so delegating a task was a way around both.
             plan_mode=self.plan_mode,
             require_approval=self.require_approval,
+            subagent_max_concurrent=self.subagent_max_concurrent,
+            subagent_max_depth=self.subagent_max_depth,
         )
         child.depth = self.depth + 1
-        start = self._fire_hook("SubagentStart", {"task": task[:2000], "depth": child.depth})
-        if start is not None and start.blocked:
-            return f"Subagent blocked by SubagentStart hook: {start.message}"
-        # ask() overwrites _approval_cb with its on_approval argument, so the
-        # parent's approver has to be passed here, not just stored on the child.
-        # With none attached the child fails closed (see _execute_tool_inner).
-        result = child.ask(task, on_approval=self._approval_cb)
-        self._fire_hook("SubagentStop", {"task": task[:2000], "result": str(result)[:4000]})
-        return result
+        if workdir is not None:
+            child.checkpoints_enabled = False
+        return child
+
+    def spawn_subagent(
+        self,
+        task: str,
+        mode: Optional[str] = None,
+        *,
+        background: bool = False,
+        isolation: str = "none",
+        resume_from: str = "",
+    ) -> str:
+        """Run a subagent. Blocks by default; the spawn_agent tool backgrounds it.
+
+        ``isolation="worktree"`` gives it its own git worktree and returns its
+        changes as a diff (see core/subagents.py). ``resume_from`` continues an
+        earlier run with its history.
+        """
+        approver = None if background else self._approval_cb
+
+        def run_child(child: "Agent", text: str) -> str:
+            start = self._fire_hook("SubagentStart", {"task": text[:2000], "depth": child.depth})
+            if start is not None and start.blocked:
+                return f"Subagent blocked by SubagentStart hook: {start.message}"
+            # ask() overwrites _approval_cb with its on_approval argument, so the
+            # parent's approver has to be passed here, not just stored on the
+            # child. With none attached the child fails closed, which is what a
+            # background run (no one watching) gets.
+            result = child.ask(text, on_approval=approver)
+            self._fire_hook("SubagentStop", {"task": text[:2000], "result": str(result)[:4000]})
+            return result
+
+        return self.subagents.start(
+            project_root=self.tools.project_root,
+            depth=self.depth,
+            task=task,
+            mode=mode or "",
+            build_child=lambda workdir: self._make_child(mode, workdir),
+            run_child=run_child,
+            background=background,
+            isolation=isolation,
+            resume_from=resume_from,
+        )
 
     # Goal-driven loop (Claude Code-style Loops: run until the goal is done)
     # -- checkpoints and rewind ---------------------------------------------
@@ -3358,6 +3472,8 @@ class Agent:
         # notice rides on the next user message.
         jobs = getattr(self.tools, "jobs", None)
         notices = jobs.pop_finished_notices() if jobs is not None else []
+        if self._subagents is not None:
+            notices = notices + self._subagents.pop_finished_notices()
         if notices:
             user_content = "[Background jobs]\n" + "\n".join(notices) + "\n\n" + user_content
 

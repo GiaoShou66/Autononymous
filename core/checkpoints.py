@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import os
 import subprocess
+import threading
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -90,6 +91,8 @@ class CheckpointStore:
         self.timeout = timeout
         self._ready = False
         self._disabled_reason = ""
+        # Background subagents snapshot concurrently; one git index at a time.
+        self._lock = threading.RLock()
 
     # -- availability -------------------------------------------------------
 
@@ -97,11 +100,12 @@ class CheckpointStore:
     def available(self) -> bool:
         if not self.enabled or self._disabled_reason:
             return False
-        try:
-            self._ensure_repo()
-        except CheckpointError as exc:
-            self._disabled_reason = str(exc)
-            return False
+        with self._lock:  # two threads must not both run `git init`
+            try:
+                self._ensure_repo()
+            except CheckpointError as exc:
+                self._disabled_reason = str(exc)
+                return False
         return True
 
     @property
@@ -199,6 +203,10 @@ class CheckpointStore:
         """
         if not self.available:
             return None
+        with self._lock:
+            return self._snapshot_locked(label)
+
+    def _snapshot_locked(self, label: str) -> Optional[str]:
         try:
             self._git("add", "-A", "--", ".")
             _, tree = self._git("write-tree")
@@ -221,9 +229,10 @@ class CheckpointStore:
         if not self.available:
             raise CheckpointError(self._disabled_reason or "checkpoints are off")
         self._verify(commit)
-        self.snapshot("before rewind")
-        _, changed = self._git("diff", "--name-only", commit, "HEAD", check=False)
-        self._git("read-tree", "--reset", "-u", commit)
+        with self._lock:
+            self.snapshot("before rewind")
+            _, changed = self._git("diff", "--name-only", commit, "HEAD", check=False)
+            self._git("read-tree", "--reset", "-u", commit)
         return [line for line in changed.splitlines() if line]
 
     def restore_path(self, commit: str, relpath: str) -> str:

@@ -135,6 +135,8 @@ def build_agent(project_path: Optional[Path]) -> Agent:
         memory=agent_memory,
         compact_threshold=cfg.compact_threshold,
         loop_detection=cfg.loop_detection,
+        subagent_max_concurrent=cfg.subagent_max_concurrent,
+        subagent_max_depth=cfg.subagent_max_depth,
         loop_tool_repeat=cfg.loop_tool_repeat,
         loop_llm_check=cfg.loop_llm_check,
         loop_check_model=cfg.loop_check_model,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,8 +60,20 @@ class ChangeEntry:
 class ChangeTracker:
     """Records all file changes made during a session."""
     entries: List[ChangeEntry] = field(default_factory=list)
-    #: Set by the agent loop around a batch of tool calls (core/checkpoints.py).
-    current_checkpoint: str = ""
+    _local: threading.local = field(default_factory=threading.local, repr=False)
+
+    @property
+    def current_checkpoint(self) -> str:
+        """Set by the agent loop around a batch of tool calls (core/checkpoints.py).
+
+        Per thread, so a background subagent's batch cannot stamp the parent's
+        changes with the wrong snapshot.
+        """
+        return getattr(self._local, "value", "")
+
+    @current_checkpoint.setter
+    def current_checkpoint(self, value: str) -> None:
+        self._local.value = value
 
     def record(
         self,
