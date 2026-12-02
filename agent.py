@@ -2798,7 +2798,7 @@ class Agent:
 
             # Plan mode: reads pass, writers are refused. `add_task` is the
             # documented exception - it is how a plan gets recorded.
-            if self.plan_mode and (tool is None or not tool.plan_mode_allows()):
+            if self.plan_mode and (tool is None or not tool.plan_mode_allows(arguments)):
                 return (
                     f"Blocked: plan mode is on, so '{name}' is not allowed. "
                     "Plan the change with add_task instead."

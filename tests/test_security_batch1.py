@@ -111,3 +111,74 @@ class TestChildrenDoNotInheritSecrets:
         set_passthrough(["LEAK_TEST_API_KEY"])
         out = ProjectTools(project_root=tmp_path, command_timeout=30).run_command(self.PROBE)
         assert "super-secret" in out
+
+
+class TestHttpRequestIsClassifiedPerCall:
+    """http_request is read-only for GET/HEAD only; any other method writes."""
+
+    @pytest.fixture
+    def agent(self, tmp_path):
+        from agent import Agent
+        from models import ModelClient
+
+        tools = ProjectTools(project_root=tmp_path, command_timeout=5)
+        model = ModelClient(model_name="deepseek:deepseek-chat", timeout=5)
+        return Agent(model=model, tools=tools, compact_threshold=0)
+
+    @pytest.fixture
+    def sent(self, monkeypatch):
+        import tools as tools_module
+
+        calls = []
+
+        class FakeResponse:
+            text = "ok"
+            status_code = 200
+            reason = "OK"
+            headers = {"Content-Type": "text/plain"}
+
+        def fake_request(method, url, **kwargs):
+            calls.append(method)
+            return FakeResponse()
+
+        monkeypatch.setattr(tools_module.requests, "request", fake_request)
+        return calls
+
+    @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE", "OPTIONS", "post", " delete "])
+    def test_writes_are_blocked_in_plan_mode(self, agent, sent, method):
+        agent.plan_mode = True
+        result = agent._execute_tool_inner("http_request", {"method": method, "url": "http://x.test/"})
+        assert result.startswith("Blocked: plan mode")
+        assert sent == []
+
+    @pytest.mark.parametrize("method", ["GET", "HEAD", "get", None])
+    def test_reads_still_run_in_plan_mode(self, agent, sent, method):
+        agent.plan_mode = True
+        args = {"url": "http://x.test/"}
+        if method is not None:
+            args["method"] = method
+        result = agent._execute_tool_inner("http_request", args)
+        assert "Status: 200" in result
+        assert len(sent) == 1
+
+    def test_non_string_method_fails_closed(self, agent, sent):
+        agent.plan_mode = True
+        result = agent._execute_tool_inner("http_request", {"method": ["GET"], "url": "http://x.test/"})
+        assert result.startswith("Blocked: plan mode")
+
+    def test_post_needs_approval_and_is_refused_without_an_approver(self, agent, sent):
+        agent.require_approval = True
+        result = agent._execute_tool_inner("http_request", {"method": "POST", "url": "http://x.test/"})
+        assert result.startswith("Blocked:") and "approv" in result
+        assert sent == []
+
+    def test_post_runs_when_the_approver_says_yes(self, agent, sent):
+        agent.require_approval = True
+        agent._approval_cb = lambda name, detail: True
+        agent._execute_tool_inner("http_request", {"method": "POST", "url": "http://x.test/"})
+        assert sent == ["POST"]
+
+    def test_other_read_only_tools_unaffected(self, agent):
+        tool = agent.tool_registry.get("read_file")
+        assert tool.plan_mode_allows({"path": "x"}) is True
+        assert tool.is_write_call({"path": "x"}) is False

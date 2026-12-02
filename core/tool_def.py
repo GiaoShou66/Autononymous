@@ -159,13 +159,34 @@ class ToolDef:
     # Optional per-tool permission hook, consulted before the global policy.
     check_permissions: Optional[Callable[[Dict[str, Any]], PermissionDecision]] = None
 
+    #: Per-call write classification for a tool that is read-only for some
+    #: arguments and a writer for others (``http_request``: GET reads, POST
+    #: writes). Receives the call's arguments and returns True when THIS call
+    #: writes. A tool-level ``is_read_only=True`` alone cannot express that, and
+    #: used to let POST/DELETE run in plan mode.
+    write_when: Optional[Callable[[Dict[str, Any]], bool]] = None
+
     def matches(self, name: str) -> bool:
         return name == self.name or name in self.aliases
 
-    def plan_mode_allows(self) -> bool:
-        """Whether plan mode may run this tool."""
+    def is_write_call(self, arguments: Optional[Dict[str, Any]] = None) -> bool:
+        """Whether this particular call changes something."""
+        if not self.is_read_only:
+            return True
+        if self.write_when is None:
+            return False
+        try:
+            return bool(self.write_when(arguments or {}))
+        except Exception:
+            # A classifier that cannot decide must not wave the call through.
+            return True
+
+    def plan_mode_allows(self, arguments: Optional[Dict[str, Any]] = None) -> bool:
+        """Whether plan mode may run this tool (this call, when arguments given)."""
         if self.allowed_in_plan_mode is not None:
             return self.allowed_in_plan_mode
+        if arguments is not None and self.write_when is not None:
+            return not self.is_write_call(arguments)
         return self.is_read_only
 
     def permission(self, arguments: Dict[str, Any]) -> PermissionDecision:
@@ -201,6 +222,7 @@ TOOL_DEFAULTS: Dict[str, Any] = {
     "requires_user_interaction": False,
     "search_hint": "",
     "check_permissions": None,
+    "write_when": None,
     "approval": "mutating",
     "allowed_in_plan_mode": None,
 }

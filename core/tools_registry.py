@@ -36,6 +36,21 @@ if TYPE_CHECKING:
 # concurrency     -> two calls may overlap safely
 # ---------------------------------------------------------------------------
 
+def http_call_writes(arguments: Dict[str, Any]) -> bool:
+    """True unless the request is a GET or HEAD.
+
+    Absent method means GET (that is what ``http_request`` itself defaults
+    to). Anything unrecognised - including OPTIONS, a non-string, or a method
+    with odd whitespace - counts as a write, so it fails closed.
+    """
+    method = arguments.get("method")
+    if method is None or method == "":
+        return False
+    if not isinstance(method, str):
+        return True
+    return method.strip().upper() not in {"GET", "HEAD"}
+
+
 READ = dict(is_read_only=True, is_concurrency_safe=True)
 READ_STATEFUL = dict(is_read_only=True, is_concurrency_safe=False)
 WRITE = dict(is_read_only=False, is_concurrency_safe=False)
@@ -70,7 +85,11 @@ TOOL_META: Dict[str, Dict[str, Any]] = {
     "search_codebase": dict(READ, search_hint="semantic search over the codebase index"),
     "search_web": dict(READ, search_hint="keyword search the public web"),
     "fetch_url": dict(READ, search_hint="download one URL"),
-    "http_request": dict(READ_STATEFUL, search_hint="send a raw HTTP request"),
+    "http_request": dict(
+        READ_STATEFUL,
+        search_hint="send a raw HTTP request",
+        write_when=http_call_writes,
+    ),
     "validate_syntax": dict(READ, search_hint="syntax-check a source file"),
     # -- execution ------------------------------------------------------
     "run_command": dict(DESTRUCTIVE, search_hint="run a shell command"),
