@@ -182,3 +182,70 @@ class TestHttpRequestIsClassifiedPerCall:
         tool = agent.tool_registry.get("read_file")
         assert tool.plan_mode_allows({"path": "x"}) is True
         assert tool.is_write_call({"path": "x"}) is False
+
+
+class TestSubagentInheritsPolicy:
+    """A spawned child must not be looser than the agent that spawned it."""
+
+    @pytest.fixture
+    def parent(self, tmp_path):
+        from agent import Agent
+        from models import ModelClient
+
+        tools = ProjectTools(project_root=tmp_path, command_timeout=5)
+        model = ModelClient(model_name="deepseek:deepseek-chat", timeout=5)
+        return Agent(model=model, tools=tools, compact_threshold=0)
+
+    @pytest.fixture
+    def seen(self, monkeypatch):
+        from agent import Agent
+
+        record = {}
+
+        def fake_ask(self, task, on_tool_call=None, on_approval=None, **kwargs):
+            record.update(
+                plan_mode=self.plan_mode,
+                require_approval=self.require_approval,
+                on_approval=on_approval,
+            )
+            return "child done"
+
+        monkeypatch.setattr(Agent, "ask", fake_ask)
+        return record
+
+    def test_plan_mode_and_approval_flags_pass_down(self, parent, seen):
+        parent.plan_mode = True
+        parent.require_approval = True
+        assert parent.spawn_subagent("do a thing") == "child done"
+        assert seen["plan_mode"] is True
+        assert seen["require_approval"] is True
+
+    def test_defaults_stay_off_when_parent_has_them_off(self, parent, seen):
+        parent.spawn_subagent("do a thing")
+        assert (seen["plan_mode"], seen["require_approval"]) == (False, False)
+
+    def test_approval_callback_is_passed_to_the_child(self, parent, seen):
+        approver = lambda name, detail: False  # noqa: E731
+        parent._approval_cb = approver
+        parent.spawn_subagent("do a thing")
+        assert seen["on_approval"] is approver
+
+    def test_child_without_an_approver_still_fails_closed(self, parent):
+        """No approver attached: a destructive tool in the child is refused."""
+        from agent import Agent
+
+        parent.require_approval = True
+        child = Agent(
+            model=parent.model, tools=parent.tools, compact_threshold=0,
+            require_approval=parent.require_approval,
+        )
+        child._approval_cb = None
+        out = child._execute_tool_inner("run_command", {"command": "echo hi"})
+        assert out.startswith("Blocked:") and "approver" in out
+
+    def test_plan_mode_child_refuses_writes(self, parent):
+        from agent import Agent
+
+        child = Agent(model=parent.model, tools=parent.tools, compact_threshold=0, plan_mode=True)
+        out = child._execute_tool_inner("write_file", {"path": "x.txt", "content": "hi"})
+        assert out.startswith("Blocked: plan mode")

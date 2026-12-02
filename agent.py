@@ -1761,12 +1761,20 @@ class Agent:
             compact_threshold=0,
             project_instructions=self.project_instructions,
             hooks=self.hooks,
+            # A child must not be looser than the agent that spawned it. Without
+            # these it started with plan_mode=False and require_approval=False,
+            # so delegating a task was a way around both.
+            plan_mode=self.plan_mode,
+            require_approval=self.require_approval,
         )
         child.depth = self.depth + 1
         start = self._fire_hook("SubagentStart", {"task": task[:2000], "depth": child.depth})
         if start is not None and start.blocked:
             return f"Subagent blocked by SubagentStart hook: {start.message}"
-        result = child.ask(task)
+        # ask() overwrites _approval_cb with its on_approval argument, so the
+        # parent's approver has to be passed here, not just stored on the child.
+        # With none attached the child fails closed (see _execute_tool_inner).
+        result = child.ask(task, on_approval=self._approval_cb)
         self._fire_hook("SubagentStop", {"task": task[:2000], "result": str(result)[:4000]})
         return result
 
