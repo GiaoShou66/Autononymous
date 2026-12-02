@@ -414,6 +414,26 @@ With more than `tool_discovery_threshold` (12) tools in total, which is always t
 
 Skills are listed in the prompt by name and description only; `read_skill` returns the full instructions. Skills selected for a request (named, or matched automatically) are still inlined, but their bodies share a budget of `min(skill_budget_tokens, skill_budget_percent × context window)` tokens (20 000 and 15 % by default). When the selection is over budget, the largest skill is listed as name-only until it fits.
 
+## Hooks, instructions and memory
+
+### Hooks
+
+Hooks are shell commands listed in `.agent/settings.json` (project, trusted folders only) and `~/.autononymous/settings.json` (every project, `global_hooks: true`; global hooks run first). Events: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `UserPromptSubmit`, `Stop`, `SessionStart`, `SessionEnd`, `PreCompact`, `PostCompact`, `SubagentStart`, `SubagentStop`, `PermissionDenied`, `PermissionRequest`, `ConfigChange`.
+
+- A `PreToolUse` hook may return `permissionDecision` `allow`, `deny` or `ask`. `ask` forces the approval prompt even where the call would have run on its own; with nobody to answer (no approver attached), the call is refused.
+- `PermissionRequest` runs only at the moment a person would be asked. `allow` answers the prompt, `deny` refuses; anything else asks as usual. It replaces the prompt and nothing more: plan mode, a `PreToolUse` deny, path containment and the permission rules still win.
+- Output longer than `hook_output_max_chars` (3000) is saved under `~/.autononymous/hook-output/<session>/` and the model gets a preview plus the file path, instead of the whole text.
+
+### Instruction files
+
+`instruction_files` (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.agentrules`, `AGENT.md`) are read from `~` and `~/.autononymous` (`instructions_from_home`), the repository root, and every folder from the root down to the working directory; the most specific comes last. A token `@path/to/file.md` imports that file, followed up to `instruction_import_hops` (4) levels; cycles are skipped. Set `AUTONOMOUS_USER_HOME` to read the home files from somewhere else.
+
+Path-scoped rules live in `.agent/rules/*.md`. A rule whose front matter has `paths: ["src/**/*.py"]` joins the system prompt the first time a matching file is read or edited; a rule without `paths` is always on. Rule text sits in the dynamic part of the system prompt, so it survives compaction. Turn off with `path_rules: false`.
+
+### Memory
+
+With `memory_index: true`, memory is a `MEMORY.md` index in `<project>/.agent/memory` (`memory_dir`), one line per entry, sent in every prompt capped at 200 lines / 25 KB. `remember` with a `topic` appends to a topic file (`<topic>.md`) and links it from the index; `read_memory` opens a topic file. Lessons from the old `.agent_memory.json` move into `MEMORY.md` on first load. `MEMORY.md` is only rewritten when lessons change during the session, so hand edits are kept.
+
 ## Configuration
 
 Everything lives in `config.yaml`. Key sections:
@@ -422,7 +442,9 @@ Everything lives in `config.yaml`. Key sections:
   `reasoning_model`, `reasoning_enabled`
 - **Limits**: `max_context_turns`, `max_iterations`, `command_timeout`,
   `request_timeout`
-- **Memory**: `memory_path`, `memory_max_lessons`, `compact_threshold`
+- **Memory**: `memory_path`, `memory_max_lessons`, `compact_threshold`, `memory_index`, `memory_dir`
+- **Instructions & hooks**: `instruction_files`, `instruction_import_hops`, `instructions_from_home`,
+  `path_rules`, `global_hooks`, `hook_output_max_chars` (see [Hooks, instructions and memory](#hooks-instructions-and-memory))
 - **Autonomous features**: `enable_auto_continuation`, `enable_iteration`,
   `enable_loops`, `enable_task_decomposition`, `enable_self_correction`,
   `enable_streaming`, plus their `max_*` / timeout counterparts
