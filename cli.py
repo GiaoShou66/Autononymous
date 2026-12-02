@@ -1647,6 +1647,10 @@ def main(
         mcp=MCPClientManager(cfg.mcp_servers, timeout=cfg.request_timeout),
         memory=agent_memory,
         compact_threshold=cfg.compact_threshold,
+        loop_detection=cfg.loop_detection,
+        loop_tool_repeat=cfg.loop_tool_repeat,
+        loop_llm_check=cfg.loop_llm_check,
+        loop_check_model=cfg.loop_check_model,
         project_instructions=_load_project_instructions(cfg.project_root),
         hooks=hook_manager,
     )

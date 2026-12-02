@@ -213,6 +213,10 @@ def _build_agent() -> Agent:
         mcp=_shared["mcp"],
         memory=_shared["memory"],
         compact_threshold=cfg.compact_threshold,
+        loop_detection=getattr(cfg, "loop_detection", True),
+        loop_tool_repeat=getattr(cfg, "loop_tool_repeat", 5),
+        loop_llm_check=getattr(cfg, "loop_llm_check", False),
+        loop_check_model=getattr(cfg, "loop_check_model", ""),
         hooks=_shared["hooks"],
     )
 

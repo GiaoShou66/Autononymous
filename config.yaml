@@ -114,6 +114,17 @@ compact_threshold: 40
 # seconds to sleep between cycles (0 = run back-to-back).
 loop_max_cycles: 10
 loop_interval_seconds: 0
+# Loop detection. Stops an agent that repeats itself: the same tool with the
+# same arguments loop_tool_repeat times in a row, or the same 50 characters of
+# prose 10 times (code fences ignored). In /loop and /autonomous the model is
+# told to change strategy; in an interactive session you are asked.
+loop_detection: true
+loop_tool_repeat: 5
+# Optional: after turn 30, ask loop_check_model (default: fast_model, else the
+# current model) every 5-15 turns whether the run is stuck; halts above 90%
+# confidence. Costs one small model call per check.
+loop_llm_check: false
+loop_check_model: ""
 # Context window in tokens. 0 = automatic: a per-model table, or what a local
 # llama.cpp/Strata server reports. The value is also sent to Ollama as num_ctx,
 # and drives token-based auto-compaction (compact_at_percent).

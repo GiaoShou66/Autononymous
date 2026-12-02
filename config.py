@@ -74,6 +74,12 @@ class Config:
     env_passthrough: list[str] = field(default_factory=list)
     #: Web panel bind address. Loopback by default; 0.0.0.0 exposes the panel.
     web_host: str = "127.0.0.1"
+    #: Loop detection (core/loop_detection.py): same call repeated, repeated text.
+    loop_detection: bool = True
+    loop_tool_repeat: int = 5
+    #: Optional cheap-model judgement call after turn 30. Off by default (it costs calls).
+    loop_llm_check: bool = False
+    loop_check_model: str = ""
     #: Context window override in tokens; 0 = per-model table / server probe.
     context_window: int = 0
     #: write_file/apply_patch refuse files the model has not read (core/edit_engine.py).
@@ -395,6 +401,12 @@ def load_config(
         or "127.0.0.1"
     )
 
+    loop_detection = _get_bool(yaml_cfg, "loop_detection", "AI_AGENT_LOOP_DETECTION", True)
+    loop_tool_repeat = max(2, _get_int(yaml_cfg, "loop_tool_repeat", "AI_AGENT_LOOP_TOOL_REPEAT", 5))
+    loop_llm_check = _get_bool(yaml_cfg, "loop_llm_check", "AI_AGENT_LOOP_LLM_CHECK", False)
+    loop_check_model = str(
+        os.environ.get("AI_AGENT_LOOP_CHECK_MODEL") or yaml_cfg.get("loop_check_model") or ""
+    ).strip()
     context_window = max(0, _get_int(yaml_cfg, "context_window", "AI_AGENT_CONTEXT_WINDOW", 0))
     require_read_before_edit = _get_bool(
         yaml_cfg, "require_read_before_edit", "AI_AGENT_REQUIRE_READ_BEFORE_EDIT", True
@@ -404,6 +416,10 @@ def load_config(
     set_require_read_before_edit(require_read_before_edit)
 
     return Config(
+        loop_detection=loop_detection,
+        loop_tool_repeat=loop_tool_repeat,
+        loop_llm_check=loop_llm_check,
+        loop_check_model=loop_check_model,
         context_window=context_window,
         require_read_before_edit=require_read_before_edit,
         env_passthrough=env_passthrough,

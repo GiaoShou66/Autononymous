@@ -47,6 +47,8 @@ CONTINUE_API_RETRY = "api_retry"
 CONTINUE_OUTPUT_LIMIT = "output_limit"
 #: The request was too long, history was compacted, and the call was repeated.
 CONTINUE_PROMPT_TOO_LONG = "prompt_too_long"
+#: A loop was detected and the model was told to change strategy.
+CONTINUE_LOOP_DETECTED = "loop_detected"
 
 CONTINUE_REASONS = (
     CONTINUE_TOOL_CALLS,
@@ -56,6 +58,7 @@ CONTINUE_REASONS = (
     CONTINUE_API_RETRY,
     CONTINUE_OUTPUT_LIMIT,
     CONTINUE_PROMPT_TOO_LONG,
+    CONTINUE_LOOP_DETECTED,
 )
 
 
@@ -210,6 +213,40 @@ def parse_tool_arguments(raw: Any) -> Dict[str, Any]:
             return {}
         return parsed if isinstance(parsed, dict) else {}
     return {}
+
+
+class BadToolArguments(dict):
+    """An empty argument dict that remembers why the real arguments were refused.
+
+    It is passed down the normal call path in place of the arguments, so the
+    existing batch and ordering logic needs no special case; the agent returns
+    ``message`` to the model instead of running the tool.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__()
+        self.message = message
+
+
+def parse_tool_arguments_checked(name: str, raw: Any) -> Dict[str, Any]:
+    """Like :func:`parse_tool_arguments`, but a malformed string is reported.
+
+    Turning garbage into ``{}`` hides the real problem from the model: the tool
+    then fails with "missing argument" and the model retries the same broken
+    JSON. Returning the parser's message lets it fix the call.
+    """
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            return BadToolArguments(f"Arguments for {name} were not valid JSON: {exc}")
+        if not isinstance(parsed, dict):
+            return BadToolArguments(
+                f"Arguments for {name} were not valid JSON: expected an object "
+                f"like {{\"key\": value}}, got {type(parsed).__name__}"
+            )
+        return parsed
+    return parse_tool_arguments(raw)
 
 
 def describe_tool_calls(tool_calls: Any) -> str:

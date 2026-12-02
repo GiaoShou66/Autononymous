@@ -9,6 +9,7 @@ Autonomous Agent Features:
 
 from __future__ import annotations
 
+import functools
 import time
 import json
 from dataclasses import dataclass, field
@@ -79,6 +80,27 @@ class AutonomousConfig:
     min_code_quality_score: float = 0.8  # 0-1 scale
 
 
+def _unattended(method):
+    """Mark the base agent as unattended while an autonomous entry point runs.
+
+    Nobody is at the keyboard during these runs, so a detected loop is answered
+    with a "change strategy" nudge rather than a question (see
+    ``Agent._handle_loop``).
+    """
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        agent = self.base_agent
+        previous = getattr(agent, "unattended", False)
+        agent.unattended = True
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            agent.unattended = previous
+
+    return wrapper
+
+
 class AutonomousAgent:
     """
     Autonomous agent with continuous coding, auto-continuation,
@@ -108,6 +130,7 @@ class AutonomousAgent:
         # Streaming buffer
         self.stream_buffer = []
     
+    @_unattended
     def continuous_code(
         self,
         initial_prompt: str,
@@ -164,6 +187,7 @@ class AutonomousAgent:
         
         return full_response
     
+    @_unattended
     def iterative_generate(
         self,
         prompt: str,
@@ -222,6 +246,7 @@ class AutonomousAgent:
         
         return best_result
     
+    @_unattended
     def execute_loop(
         self,
         goal: str,
@@ -266,6 +291,7 @@ class AutonomousAgent:
         
         return results
     
+    @_unattended
     def decompose_and_execute(
         self,
         complex_task: str,
@@ -343,6 +369,7 @@ class AutonomousAgent:
             "summary": self._summarize_results(subtasks, results),
         }
     
+    @_unattended
     def stream_generate(
         self,
         prompt: str,
@@ -387,6 +414,7 @@ class AutonomousAgent:
             
             return result
     
+    @_unattended
     def auto_correct(
         self,
         code: str,

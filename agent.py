@@ -26,6 +26,8 @@ from core.streaming_executor import StreamingToolExecutor
 from core.permissions import ToolPermissions, PermissionChecker
 from core import context as ctx
 from core.tokens import estimate_tokens
+from core.turn import BadToolArguments
+from core.loop_detection import LoopDetector, LoopSignal, StreamLoopDetected, make_llm_check
 
 
 
@@ -1333,6 +1335,18 @@ class Agent:
     # Rolling summary of compacted turns when persistent memory is off. With
     # memory on, the summary lives in memory.rolling_summary instead.
     session_summary: str = field(default="", repr=False)
+    # Loop detection (core/loop_detection.py). Layers 1 and 2 are free string
+    # checks; layer 3 asks a cheap model and is off unless loop_llm_check.
+    loop_detection: bool = True
+    loop_tool_repeat: int = 5
+    loop_llm_check: bool = False
+    loop_check_model: str = ""
+    # True while a /loop or /autonomous run is driving the agent with nobody at
+    # the keyboard: a detected loop then nudges the model instead of asking.
+    unattended: bool = field(default=False, repr=False)
+    _loop_detector: Optional[Any] = field(default=None, repr=False)
+    # Most nudges one turn will send before giving up on a loop.
+    max_loop_nudges: int = 3
     # Context techniques (see core/context.py). A tool result over this many
     # characters is written to disk and replaced by a preview and a path. 0
     # turns the whole family off, which keeps old behaviour for callers that
@@ -1855,6 +1869,85 @@ class Agent:
         return result
 
     # Goal-driven loop (Claude Code-style Loops: run until the goal is done)
+    # -- loop detection -----------------------------------------------------
+
+    def _get_loop_detector(self) -> Optional[LoopDetector]:
+        if not self.loop_detection:
+            return None
+        if self._loop_detector is None:
+            check = make_llm_check(self._loop_check_chat) if self.loop_llm_check else None
+            self._loop_detector = LoopDetector(tool_repeat=self.loop_tool_repeat, llm_check=check)
+        return self._loop_detector
+
+    def _loop_check_chat(self, messages: List[Message]) -> Dict[str, Any]:
+        """One call to the cheap model that judges whether the agent is looping."""
+        import copy
+
+        client = self.model
+        name = (self.loop_check_model or getattr(self.model, "fast_model", "") or "").strip()
+        if name and hasattr(self.model, "select_model"):
+            client = copy.copy(self.model)
+            client.select_model(name)
+        return client.chat(messages)
+
+    def _handle_loop(self, signal: LoopSignal, nudges: int) -> str:
+        """Act on a detected loop. Returns ``"continue"`` or ``"stop"``.
+
+        Unattended runs get a "change strategy" message (up to
+        ``max_loop_nudges`` per turn, then they stop). An interactive session
+        asks the person; with nobody to ask, it stops, which is the safe side.
+        """
+        detector = self._get_loop_detector()
+        note = f"[Loop detected] {signal.reason}"
+        if self.unattended:
+            if nudges >= self.max_loop_nudges:
+                return "stop"
+            self.history.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"{note} You are going in circles. Stop repeating that. Change "
+                        "strategy: re-read the goal, try a different approach or a "
+                        "different tool, or say plainly what is blocking you."
+                    ),
+                }
+            )
+            if detector:
+                detector.reset()
+            return "continue"
+        ask = self._ask_question_cb
+        if ask is None:
+            return "stop"
+        try:
+            answer = ask(
+                [
+                    {
+                        "header": "Loop",
+                        "question": f"The agent seems stuck. {signal.reason} What now?",
+                        "options": [
+                            {"label": "Keep going", "description": "Carry on as before."},
+                            {"label": "Change strategy", "description": "Tell the model to try something different."},
+                            {"label": "Stop", "description": "End this turn."},
+                        ],
+                    }
+                ]
+            )
+        except Exception:
+            return "stop"
+        text = str(answer or "")
+        if "Stop" in text.split("A:", 1)[-1] or "A:" not in text:
+            return "stop"
+        if "Change strategy" in text:
+            self.history.append(
+                {
+                    "role": "user",
+                    "content": f"{note} Change strategy: try a different approach.",
+                }
+            )
+        if detector:
+            detector.reset()
+        return "continue"
+
     LOOP_DONE_SENTINEL = "GOAL_COMPLETE"
 
     def run_goal_loop(
@@ -1877,6 +1970,17 @@ class Agent:
         """
         import time as _time
 
+        previous, self.unattended = self.unattended, True
+        try:
+            return self._run_goal_cycles(
+                goal, max_cycles, interval, on_tool_call, on_cycle, should_stop, _time
+            )
+        finally:
+            self.unattended = previous
+
+    def _run_goal_cycles(
+        self, goal, max_cycles, interval, on_tool_call, on_cycle, should_stop, _time
+    ) -> str:
         for cycle in range(1, max_cycles + 1):
             if should_stop and should_stop():
                 return f"Loop stopped by user after {cycle - 1} cycle(s)."
@@ -1961,6 +2065,8 @@ class Agent:
         dropped = max(0, len(self.history) - 1)
         self.history = self.history[0:1]
         self.session_summary = ""
+        if self._loop_detector is not None:
+            self._loop_detector.reset()
         return dropped
 
     def generate_project_instructions(self, file_listing: str, snippets: str) -> str:
@@ -2231,6 +2337,10 @@ class Agent:
     # Tool execution
     def _execute_tool(self, name: str, arguments: dict) -> str:
         """Run a tool call through hooks, then execute it."""
+        # Arguments that were not valid JSON: tell the model, run nothing (no
+        # hook, no approval prompt for a call that cannot be understood).
+        if isinstance(arguments, BadToolArguments):
+            return arguments.message
         # PreToolUse hooks can veto the call (exit code 2).
         if self.hooks and self.hooks.has("PreToolUse"):
             pre = self.hooks.run(
@@ -3076,6 +3186,7 @@ class Agent:
         """
         from core.turn import (
             CONTINUE_API_RETRY,
+            CONTINUE_LOOP_DETECTED,
             CONTINUE_MISSED_TOOL_CALL,
             CONTINUE_OUTPUT_LIMIT,
             CONTINUE_PROMPT_TOO_LONG,
@@ -3086,7 +3197,7 @@ class Agent:
             TurnState,
             blocked_result,
             describe_tool_calls,
-            parse_tool_arguments,
+            parse_tool_arguments_checked,
             result_from_state,
         )
 
@@ -3100,6 +3211,27 @@ class Agent:
         # a row means the model is retrying a blocked action, so the turn stops
         # and says why instead of spending the whole iteration budget on it.
         state_denial_streak = 0
+
+        # Loop detection. A new interactive message starts a clean slate; a
+        # /loop or /autonomous run keeps counting across its cycles.
+        detector = self._get_loop_detector()
+        if detector is not None and not self.unattended:
+            detector.reset()
+        loop_nudges = 0
+
+        def react_to_loop(signal: LoopSignal, state: TurnState) -> Optional[Any]:
+            """Handle a detected loop; a TurnResult when the turn must end."""
+            nonlocal loop_nudges
+            action = self._handle_loop(signal, loop_nudges)
+            loop_nudges += 1
+            if action == "stop":
+                return result_from_state(
+                    state,
+                    f"Stopped: the agent was going in circles. {signal.reason}",
+                    final=False,
+                )
+            state.record(CONTINUE_LOOP_DETECTED, signal.reason[:200])
+            return None
 
         # UserPromptSubmit hooks can block a prompt or add context to it.
         if self.hooks and self.hooks.has("UserPromptSubmit"):
@@ -3127,6 +3259,16 @@ class Agent:
         self.last_used_skill_names = [skill.name for skill in selected_skills]
         state = TurnState(max_iterations=self.max_iterations)
 
+        stream_cb = on_token
+        if detector is not None and on_token is not None:
+
+            def stream_cb(delta: str, _forward=on_token) -> None:
+                signal = detector.feed_text(delta)
+                if signal is not None:
+                    # Stop reading the reply; nothing more of it is worth having.
+                    raise StreamLoopDetected(signal)
+                _forward(delta)
+
         try:
             while not state.exhausted():
                 state.next_turn()
@@ -3145,16 +3287,26 @@ class Agent:
                     if on_token and hasattr(self.model, "chat_stream")
                     else None
                 )
+                if detector is not None:
+                    detector.begin_response()
                 try:
                     response_msg, retries_used, last_error = self._chat_with_retry(
                         outbound,
                         available_tools,
-                        on_token,
+                        stream_cb,
                         on_retry=lambda n, err: state.record(
                             CONTINUE_API_RETRY, f"attempt {n}: {err[:160]}"
                         ),
                         on_tool_call_ready=early.on_tool_call_ready if early else None,
                     )
+                except StreamLoopDetected as looped:
+                    if early:
+                        early.close()
+                    # The partial reply is dropped, never stored in history.
+                    ended = react_to_loop(looped.signal, state)
+                    if ended is not None:
+                        return ended
+                    continue
                 except BaseException:
                     if early:
                         early.close()
@@ -3208,6 +3360,15 @@ class Agent:
                 self.total_tokens_out += self._estimate_tokens(
                     str(response_msg.get("content") or "")
                 )
+                if detector is not None and on_token is None:
+                    # Nothing streamed, so check the finished text instead.
+                    detector.begin_response()
+                    spotted = detector.feed_text(str(response_msg.get("content") or ""))
+                    if spotted is not None:
+                        ended = react_to_loop(spotted, state)
+                        if ended is not None:
+                            return ended
+                        continue
 
                 tool_calls = response_msg.get("tool_calls")
                 content = response_msg.get("content", "")
@@ -3319,8 +3480,20 @@ class Agent:
                 for tc in tool_calls:
                     func = tc.get("function", {})
                     parsed.append(
-                        (func.get("name", "unknown"), parse_tool_arguments(func.get("arguments", {})))
+                        (
+                            func.get("name", "unknown"),
+                            parse_tool_arguments_checked(
+                                func.get("name", "unknown"), func.get("arguments", {})
+                            ),
+                        )
                     )
+
+                loop_signal = None
+                if detector is not None:
+                    for call_name, call_args in parsed:
+                        spotted = detector.record_tool_call(call_name, call_args)
+                        if spotted is not None and loop_signal is None:
+                            loop_signal = spotted
 
                 results = self._execute_tool_batch(parsed, on_tool_call, prefetched)
 
@@ -3332,6 +3505,14 @@ class Agent:
                     self.history.append(tool_message)
 
                 state.record(CONTINUE_TOOL_CALLS, describe_tool_calls(tool_calls))
+
+                if detector is not None:
+                    if loop_signal is None:
+                        loop_signal = detector.end_turn(self.history)
+                    if loop_signal is not None:
+                        ended = react_to_loop(loop_signal, state)
+                        if ended is not None:
+                            return ended
 
                 if results and all(
                     str(r).startswith(("Permission denied for", "Blocked:")) for r in results

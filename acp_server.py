@@ -424,6 +424,10 @@ def build_agent(cwd: Path, mcp_servers: Dict[str, Dict[str, Any]]) -> Any:
         mcp=MCPClientManager(servers, timeout=cfg.request_timeout),
         memory=AgentMemory.load(memory_path, max_lessons=cfg.memory_max_lessons),
         compact_threshold=cfg.compact_threshold,
+        loop_detection=cfg.loop_detection,
+        loop_tool_repeat=cfg.loop_tool_repeat,
+        loop_llm_check=cfg.loop_llm_check,
+        loop_check_model=cfg.loop_check_model,
         project_instructions=_project_instructions(cfg.project_root),
         hooks=HookManager(settings["hooks"], cfg.project_root),
     )

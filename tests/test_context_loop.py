@@ -300,6 +300,9 @@ def test_a_successful_call_resets_the_denial_streak(agent, monkeypatch):
         "function": {"name": "delete_file", "arguments": json.dumps({"path": "x"})},
     }
     agent.max_iterations = 6
+    # Six identical calls is what loop detection exists to catch; this test is
+    # about the denial streak, so keep that layer out of the way.
+    agent.loop_detection = False
     agent.model = _Scripted([_reply("trying", tool_calls=[call])])
 
     result = agent.ask_turn("try repeatedly")
