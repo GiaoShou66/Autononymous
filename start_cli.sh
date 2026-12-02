@@ -2,7 +2,7 @@
 # Start the agent's terminal UI (cli.py).
 #
 #   ./start_cli.sh                     work on the folder you ran this from
-#   ./start_cli.sh -p ~/my/project     any cli.py options are passed through
+#   ./start_cli.sh -C ~/my/project     any cli.py options are passed through
 #
 # First run creates .venv and installs requirements.txt.
 

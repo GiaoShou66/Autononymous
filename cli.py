@@ -1512,13 +1512,63 @@ def _read_multiline(label: str) -> str:
     return "\n".join(lines)
 
 
+def _run_headless_cli(agent, session_store, prompt, output_format, schema, out, model_client) -> int:
+    """`cli.py -p`: one fresh session, one prompt, result on ``out``; returns the exit code."""
+    from core import headless as _headless
+
+    session_id = uuid4().hex[:12]
+
+    def save() -> None:
+        session_store.save(
+            session_id,
+            agent.history,
+            agent.mode,
+            agent.tasks,
+            title=" ".join(prompt.split())[:64] or "Headless run",
+            plan_mode=agent.plan_mode,
+            require_approval=agent.require_approval,
+            model_name=model_client.model_name,
+        )
+
+    try:
+        return _headless.run_headless(
+            agent, prompt, output_format=output_format, schema=schema, out=out,
+            session_id=session_id, on_finish=save,
+        )
+    finally:
+        sys.stdout = out
+        mcp = getattr(agent, "mcp", None)
+        if mcp is not None:
+            try:
+                mcp.close()
+            except Exception:
+                pass
+
+
 @app.command()
 def main(
     project_path: Optional[Path] = typer.Option(
         None,
         "--project-path",
-        "-p",
+        "-C",
         help="Path to the project the agent should work on.",
+    ),
+    print_prompt: Optional[str] = typer.Option(
+        None,
+        "--print",
+        "-p",
+        help="Headless: run this prompt, print the answer and exit (no REPL). "
+        "Piped stdin is appended; '-p -' reads the prompt from stdin only.",
+    ),
+    output_format: str = typer.Option(
+        "text",
+        "--output-format",
+        help="Headless output: text, json (one result object) or stream-json (NDJSON events).",
+    ),
+    json_schema: Optional[Path] = typer.Option(
+        None,
+        "--json-schema",
+        help="Headless: require a JSON reply matching this JSON Schema file (retried once on mismatch).",
     ),
     model: Optional[str] = typer.Option(
         None,
@@ -1579,8 +1629,32 @@ def main(
     ),
 ) -> None:
     """
-    Start an interactive REPL with the local AI agent.
+    Start an interactive REPL with the local AI agent (or, with -p, answer one prompt and exit).
     """
+    headless = print_prompt is not None
+    headless_out = sys.stdout
+    headless_prompt = ""
+    headless_schema = None
+    if headless:
+        from core import headless as _headless
+
+        try:
+            if output_format not in _headless.OUTPUT_FORMATS:
+                raise _headless.HeadlessUsageError(
+                    f"unknown --output-format '{output_format}'; use one of "
+                    + ", ".join(_headless.OUTPUT_FORMATS)
+                )
+            headless_schema = _headless.load_schema(json_schema) if json_schema else None
+            headless_prompt = _headless.build_prompt(print_prompt or "", sys.stdin)
+        except _headless.HeadlessUsageError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            raise typer.Exit(code=_headless.EXIT_USAGE)
+        # Only the result goes to stdout; banners, warnings and anything the
+        # agent prints go to stderr so json/stream-json output stays parseable.
+        sys.stdout = sys.stderr
+    elif json_schema is not None or output_format != "text":
+        sys.stderr.write("Error: --output-format and --json-schema need -p/--print.\n")
+        raise typer.Exit(code=2)
     # Default to this script's own directory, NOT the current working
     # directory. cli.py is sometimes launched by double-clicking it directly
     # (bypassing start_cli.bat, which does `cd` first) or from a shortcut
@@ -1635,7 +1709,8 @@ def main(
     memory_path = cfg.memory_path or (cfg.project_root / ".agent_memory.json")
     agent_memory = AgentMemory.load(memory_path, max_lessons=cfg.memory_max_lessons)
     # Project hooks run shell commands, so they load only from trusted folders.
-    settings = load_project_settings(cfg.project_root, ask=prompt_trust)
+    # Headless runs never stop to ask: an untrusted folder's hooks stay off.
+    settings = load_project_settings(cfg.project_root, ask=None if headless else prompt_trust)
     hook_manager = HookManager(settings["hooks"], cfg.project_root)
     agent = Agent(
         model=model_client,
@@ -1705,6 +1780,12 @@ def main(
             "Start again with --project-path C:/path/to/your/project or update config.yaml."
         )
         raise typer.Exit(code=1)
+
+    if headless:
+        raise typer.Exit(code=_run_headless_cli(
+            agent, session_store, headless_prompt, output_format, headless_schema, headless_out,
+            model_client,
+        ))
 
     saved_sessions = session_store.list_sessions()
     current_session_id = uuid4().hex[:12]

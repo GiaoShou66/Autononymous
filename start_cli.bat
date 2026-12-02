@@ -2,7 +2,7 @@
 REM Start the agent's terminal UI (cli.py).
 REM
 REM   start_cli.bat                    work on the folder you ran this from
-REM   start_cli.bat -p C:\my\project   any cli.py options are passed through
+REM   start_cli.bat -C C:\my\project   any cli.py options are passed through
 REM
 REM First run creates .venv and installs requirements.txt.
 

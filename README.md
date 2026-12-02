@@ -30,7 +30,7 @@ On macOS/Linux, use `start_cli.sh` / `start_web_panel.sh` (`chmod +x` them first
 `start_cli` does steps 1–2 for you on first run (creates `.venv`, installs
 `requirements.txt`, and reinstalls when a dependency is missing). Run it from
 any folder and the agent works on that folder; double-click it, or pass your
-own options, and it behaves like `cli.py` (`start_cli.bat -p C:\my\project`,
+own options, and it behaves like `cli.py` (`start_cli.bat -C C:\my\project`,
 `./start_cli.sh --model qwen3:8b`).
 
 **Don't double-click `cli.py` or `web\server.py` directly** — without a venv
@@ -75,6 +75,33 @@ Tab-completes slash commands and keeps prompt history across sessions
 (`pyreadline3` on Windows, stdlib `readline` elsewhere). **Ctrl-C during a
 reply stops just that generation** — whatever text had already streamed is
 kept, not lost — instead of killing the whole REPL.
+
+### Headless (`cli.py -p`)
+
+`-p/--print "prompt"` answers one prompt and exits, for scripts and CI. Piped
+stdin is appended to the prompt (`git diff | python cli.py -p "review this"`);
+`-p -` takes the whole prompt from stdin. The project folder is `-C PATH`
+(`--project-path`; `-p` used to mean the project path and now means print).
+
+| `--output-format` | stdout |
+|---|---|
+| `text` (default) | the answer |
+| `json` | one object: `type`, `result`, `is_error`, `stop_reason`, `turns`, `tool_calls`, `session_id` |
+| `stream-json` | one JSON event per line: `system` (init), `text` (each token), `tool_use`, then the `result` object |
+
+`--json-schema schema.json` asks for a JSON reply matching the schema; the
+parsed value is printed (`text`) or put in `structured_output`. It is checked
+with `jsonschema` when installed, otherwise with a built-in checker (type,
+required, properties, items, enum, additionalProperties). A reply that does
+not match goes back to the model once with the errors; a second miss is an error.
+
+Only the result goes to stdout; everything else goes to stderr. Nobody is there
+to approve anything, so approval prompts are refused (set `permission_mode:
+accept-edits` to let edits through), questions to the user are answered "decide
+yourself", an untrusted folder's hooks stay off, and the run counts as
+unattended (`sandbox_mode: auto` sandboxes commands). Each run is saved as a new
+session. Exit codes: `0` answered, `1` the turn did not finish or the reply did
+not match the schema, `2` bad arguments.
 
 ### Web Panel (`web/server.py`)
 
