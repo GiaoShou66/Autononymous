@@ -1759,41 +1759,6 @@ def main(
         cfg.routing_mode = model_client.routing_mode
         agent.model = model_client
 
-    def _model_source(field_name: str, env_name: str) -> str:
-        if model and field_name == "model_name":
-            return "the --model flag"
-        if os.environ.get(env_name, "").strip():
-            return f"the {env_name} environment variable (or .env.local)"
-        return f"config.yaml's {field_name}"
-
-    def replace_missing_local_models() -> None:
-        """A model name that isn't pulled into Ollama 404s on every turn.
-        Swap each one for an installed model and say where the bad name came
-        from, so the user knows what to fix."""
-        installed = model_client.installed_local_models()
-        if not installed:
-            return
-        fallback = installed[0]
-        routed = model_client.routing_mode.strip().lower() in {"hybrid", "relay"}
-        slots = [("model_name", "AI_AGENT_MODEL")]
-        if routed:
-            slots += [("fast_model", "AI_AGENT_FAST_MODEL"), ("reasoning_model", "AI_AGENT_REASONING_MODEL")]
-        for field_name, env_name in slots:
-            current = getattr(model_client, field_name)
-            if not model_client.is_missing_local_model(current):
-                continue
-            setattr(model_client, field_name, fallback)
-            setattr(cfg, field_name, fallback)
-            console.print(
-                f"[yellow]{field_name} {current} (from {_model_source(field_name, env_name)}) "
-                f"isn't installed in Ollama; using {fallback} instead. Fix that setting "
-                f"or run `ollama pull {current}`.[/yellow]",
-                markup=True, highlight=False,
-            )
-        agent.model = model_client
-
-    replace_missing_local_models()
-
     if not saved_sessions:
         save_active_session()
 
