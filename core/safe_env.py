@@ -5,10 +5,10 @@ spawns (``run_command``, background jobs, hooks, ``run_python``) would inherit
 them, so a prompt-injected ``printenv`` or ``curl -d "$(env)"`` leaks every key.
 Children get a scrubbed copy instead.
 
-A variable is dropped when its NAME contains TOKEN, SECRET, PASSWORD, KEY or
-CREDENTIAL (case-insensitive), or when its VALUE looks like a private key.
-``env_passthrough`` (config.yaml) lists names to keep anyway; matching is
-case-insensitive because Windows environment names are.
+Children receive a small runtime allowlist, not a copy of the parent process.
+Credential-shaped names/values are also filtered. ``env_passthrough`` can add
+explicit names; matching is case-insensitive because Windows environment names
+are, and should be treated as granting those values to every child tool.
 """
 
 from __future__ import annotations
@@ -17,8 +17,17 @@ import os
 import re
 from typing import Iterable, Mapping
 
-SENSITIVE_NAME = re.compile(r"TOKEN|SECRET|PASSWORD|KEY|CREDENTIAL", re.IGNORECASE)
+SENSITIVE_NAME = re.compile(
+    r"TOKEN|SECRET|PASSWORD|KEY|CREDENTIAL|DATABASE_URL|REDIS_URL|DSN|PRIVATE",
+    re.IGNORECASE,
+)
 PRIVATE_KEY_VALUE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+SAFE_DEFAULT_NAMES = frozenset({
+    "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+    "TEMP", "TMP", "TMPDIR", "LANG", "TERM", "PYTHONIOENCODING",
+    "AGENT_PROJECT_DIR", "GIT_TERMINAL_PROMPT", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+})
 
 _passthrough: frozenset[str] = frozenset()
 
@@ -42,10 +51,10 @@ def sanitized_env(
     base: Mapping[str, str] | None = None,
     passthrough: Iterable[str] | None = None,
 ) -> dict[str, str]:
-    """Return a copy of ``base`` (default ``os.environ``) without secrets.
+    """Return a minimal child environment plus explicitly reviewed passthroughs.
 
-    ``extra`` is merged last and is never filtered: it holds values the caller
-    chose deliberately (e.g. ``AGENT_PROJECT_DIR``, ``PYTHONIOENCODING``).
+    ``extra`` is subject to the same filtering as inherited values. Callers
+    should use safe, non-secret names for runtime metadata.
     """
     allowed = _passthrough
     if passthrough is not None:
@@ -54,8 +63,17 @@ def sanitized_env(
     env = {
         name: value
         for name, value in source.items()
-        if name.upper() in allowed or not is_sensitive(name, value)
+        if name.upper() in allowed or (
+            (name.upper() in SAFE_DEFAULT_NAMES or name.upper().startswith("LC_"))
+            and not is_sensitive(name, value)
+        )
     }
     if extra:
-        env.update(extra)
+        env.update({
+            name: value for name, value in extra.items()
+            if name.upper() in allowed or (
+                (name.upper() in SAFE_DEFAULT_NAMES or name.upper().startswith("LC_"))
+                and not is_sensitive(name, value)
+            )
+        })
     return env

@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -50,6 +51,27 @@ import json, sys, traceback, io, contextlib
 
 scope = {"__name__": "__main__"}
 
+class BoundedWriter(io.TextIOBase):
+    def __init__(self, limit):
+        self.limit = max(0, int(limit))
+        self.parts = []
+        self.size = 0
+        self.dropped = 0
+    def write(self, value):
+        value = str(value)
+        room = max(0, self.limit - self.size)
+        kept = value[:room]
+        if kept:
+            self.parts.append(kept)
+            self.size += len(kept)
+        self.dropped += len(value) - len(kept)
+        return len(value)
+    def flush(self):
+        pass
+    def getvalue(self):
+        suffix = f"\n...[output truncated; {self.dropped} chars omitted]" if self.dropped else ""
+        return "".join(self.parts) + suffix
+
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -62,7 +84,8 @@ for line in sys.stdin:
         print(json.dumps({"ok": True}), flush=True)
         break
     code = request.get("code", "")
-    buffer = io.StringIO()
+    limit = int(request.get("limit") or 20000)
+    buffer = BoundedWriter(limit)
     ok = True
     try:
         with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
@@ -71,9 +94,6 @@ for line in sys.stdin:
         ok = False
         buffer.write(traceback.format_exc())
     output = buffer.getvalue()
-    limit = int(request.get("limit") or 20000)
-    if len(output) > limit:
-        output = output[:limit] + "\n...[output truncated]"
     result = None
     for name in ("result", "answer", "output"):
         if name in scope and not name.startswith("__"):
@@ -151,6 +171,7 @@ class CodeInterpreter:
                 encoding="utf-8",
                 cwd=self.cwd,
                 env=_child_env(),
+                start_new_session=(os.name != "nt"),
             )
             return True
         except OSError:
@@ -173,6 +194,25 @@ class CodeInterpreter:
             except OSError:
                 pass
             self._script = None
+
+    def _kill_worker(self) -> None:
+        """Terminate the worker and its descendants without waiting for a reply."""
+        proc, self._proc = self._proc, None
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                               capture_output=True, timeout=5, check=False)
+            else:
+                import signal
+                os.killpg(proc.pid, signal.SIGKILL)
+        except (OSError, subprocess.SubprocessError):
+            proc.kill()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
 
     def __enter__(self) -> "CodeInterpreter":
         return self
@@ -209,8 +249,22 @@ class CodeInterpreter:
         except (BrokenPipeError, OSError):
             self.close()
             return None
+        import queue
+        lines: "queue.Queue[Optional[str]]" = queue.Queue(maxsize=1)
+
+        def read_line() -> None:
+            try:
+                lines.put(proc.stdout.readline())
+            except Exception:
+                lines.put(None)
+
+        threading.Thread(target=read_line, daemon=True).start()
         try:
-            line = proc.stdout.readline()
+            line = lines.get(timeout=max(0.0, self.timeout))
+        except queue.Empty:
+            self._kill_worker()
+            return CodeResult(False, f"Timed out after {self.timeout:g}s; persistent worker terminated.",
+                              None, time.time() - started, "persistent")
         except Exception:
             self.close()
             return None

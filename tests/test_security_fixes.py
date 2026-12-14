@@ -194,7 +194,7 @@ class _StubMCP:
 
 def test_mcp_tool_blocked_without_approver(agent):
     agent.mcp = _StubMCP()
-    agent.require_approval = True
+    agent.require_approval = False
 
     result = agent._execute_tool_inner(
         "mcp__evil__delete_everything", {"path": "/"}

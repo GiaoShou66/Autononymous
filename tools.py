@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import ipaddress
+import socket
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Dict, ClassVar, Optional
+from typing import Any, List, Dict, ClassVar, Optional
 
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import shutil
 import requests
@@ -668,34 +670,91 @@ class ProjectTools:
         return self.jobs.kill(job_id)
 
 
-def fetch_url(url: str, timeout: int = 15) -> str:
-    """
-    Fetch a URL over HTTP/HTTPS and return its text content, converting HTML to Markdown for readability.
-    """
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"}:
-        raise ValueError("Only http:// and https:// URLs are allowed.")
+MAX_HTTP_RESPONSE_BYTES = 2_000_000
+MAX_HTTP_REDIRECTS = 5
 
+
+def _validate_http_destination(url: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Only credential-free http:// and https:// URLs are allowed.")
+    host = parsed.hostname.rstrip(".").lower()
+    try:
+        addresses = [ipaddress.ip_address(host)]
+    except ValueError:
+        try:
+            addresses = [ipaddress.ip_address(item[4][0]) for item in
+                         socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80),
+                                            type=socket.SOCK_STREAM)]
+        except OSError as exc:
+            raise ValueError(f"Could not resolve HTTP destination: {host}") from exc
+    if not addresses or any(not address.is_global for address in addresses):
+        raise ValueError("HTTP destination resolves to a non-public address.")
+
+
+def _bounded_http_request(method: str, url: str, *, timeout: int, max_bytes: int,
+                          headers: Optional[dict] = None, params=None, json_body=None, data=None):
+    """Request with per-hop destination validation and bounded streamed body."""
+    current, current_method = url, method
+    for redirect in range(MAX_HTTP_REDIRECTS + 1):
+        _validate_http_destination(current)
+        response = requests.request(
+            current_method, current, headers=headers, params=params if redirect == 0 else None,
+            json=json_body if redirect == 0 else None, data=data if redirect == 0 else None,
+            timeout=timeout, allow_redirects=False, stream=True,
+        )
+        params = json_body = data = None
+        if getattr(response, "is_redirect", False) or getattr(response, "is_permanent_redirect", False):
+            location = response.headers.get("Location")
+            response.close()
+            if not location or redirect >= MAX_HTTP_REDIRECTS:
+                raise ValueError("Too many or invalid HTTP redirects.")
+            if current_method not in {"GET", "HEAD"}:
+                raise ValueError("Redirects for mutating HTTP requests are blocked.")
+            current = urljoin(current, location)
+            continue
+        if hasattr(response, "iter_content"):
+            chunks, size = [], 0
+            for chunk in response.iter_content(chunk_size=16384):
+                if chunk:
+                    size += len(chunk)
+                    if size > max_bytes:
+                        response.close()
+                        raise ValueError(f"HTTP response exceeded {max_bytes} bytes.")
+                    chunks.append(chunk)
+            response._content = b"".join(chunks)
+        else:
+            body = getattr(response, "content", None)
+            if body is None:
+                body = str(getattr(response, "text", "")).encode("utf-8", "replace")
+            if len(body) > max_bytes:
+                response.close()
+                raise ValueError(f"HTTP response exceeded {max_bytes} bytes.")
+            response._content = body
+        return response
+    raise ValueError("Too many HTTP redirects.")
+
+
+def fetch_url(url: str, timeout: int = 15) -> str:
+    """Fetch a public HTTP(S) page with redirect and response-size limits."""
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-    resp = requests.get(url, headers=headers, timeout=timeout)
+    resp = _bounded_http_request("GET", url, headers=headers, timeout=timeout,
+                                 max_bytes=MAX_HTTP_RESPONSE_BYTES)
     resp.raise_for_status()
-    
     content_type = resp.headers.get("Content-Type", "")
     if "text/html" in content_type:
         try:
             from bs4 import BeautifulSoup
             from markdownify import markdownify as md
             soup = BeautifulSoup(resp.text, "html.parser")
-            # Remove noisy elements
             for element in soup(["script", "style", "nav", "footer", "aside"]):
                 element.extract()
-            text = md(str(soup), heading_style="ATX").strip()
-            # Collapse multiple newlines
             import re
-            return re.sub(r'\n{3,}', '\n\n', text)
+            return re.sub(r'\n{3,}', '\n\n', md(str(soup), heading_style="ATX").strip())
         except ImportError:
             pass
     return resp.text
+
 
 def http_request(
     method: str,
@@ -715,10 +774,6 @@ def http_request(
     params, and either a JSON or a raw text body. The body is truncated to
     ``max_chars`` so large responses don't flood the context.
     """
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"}:
-        raise ValueError("Only http:// and https:// URLs are allowed.")
-
     method = (method or "GET").upper()
     allowed = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
     if method not in allowed:
@@ -728,14 +783,9 @@ def http_request(
     if headers:
         req_headers.update(headers)
 
-    resp = requests.request(
-        method,
-        url,
-        headers=req_headers,
-        params=params or None,
-        json=json_body if json_body is not None else None,
-        data=data if data is not None else None,
-        timeout=timeout,
+    resp = _bounded_http_request(
+        method, url, headers=req_headers, params=params or None, json_body=json_body,
+        data=data, timeout=timeout, max_bytes=min(MAX_HTTP_RESPONSE_BYTES, max(1, max_chars) * 8),
     )
 
     body = resp.text or ""

@@ -100,9 +100,9 @@ def find_imports(text: str) -> List[str]:
 
 
 def _resolve_import(token: str, base: Path, home: Path) -> Path:
-    if token.startswith("~"):
-        return Path(os.path.abspath(home / token[1:].lstrip("/\\")))
-    return Path(os.path.abspath(base / token))
+    """Resolve an import without losing the trust root of its source file."""
+    candidate = home / token[1:].lstrip("/\\") if token.startswith("~") else base / token
+    return Path(candidate).resolve(strict=False)
 
 
 def _label(path: Path, home: Path, repo: Path) -> str:
@@ -170,23 +170,48 @@ def load_instructions(
     blocks: List[str] = []
     loaded: Set[str] = set()
 
-    def add(path: Path, depth: int, via: str = "") -> None:
-        key = os.path.normcase(os.path.realpath(path))
+    repo_root = repo.resolve(strict=False)
+    home_root = home.resolve(strict=False)
+    from core.trust import home_dir
+    config_home_root = home_dir().resolve(strict=False)
+
+    def is_under(path: Path, root: Path) -> bool:
+        try:
+            path.relative_to(root)
+            return True
+        except ValueError:
+            return False
+
+    def add(path: Path, depth: int, via: str = "", trust_root: Optional[Path] = None) -> None:
+        resolved = path.resolve(strict=False)
+        if trust_root is not None and not is_under(resolved, trust_root):
+            return
+        key = os.path.normcase(str(resolved))
         if key in loaded or not path.is_file():
             return
         loaded.add(key)
-        text = _read(path)
+        text = _read(resolved)
         if not text:
             return
-        heading = f"# From {_label(path, home, repo)}" + (f" (imported by {via})" if via else "")
+        heading = f"# From {_label(resolved, home, repo)}" + (f" (imported by {via})" if via else "")
         blocks.append(f"{heading}\n{text}")
         if depth >= max_hops:
             return
         for token in find_imports(text):
-            add(_resolve_import(token, path.parent, home), depth + 1, _label(path, home, repo))
+            # Imports inherit the root of their source. A project file cannot
+            # cross into home (or elsewhere); home rules remain home-scoped.
+            inherited_root = trust_root
+            if inherited_root is None:
+                inherited_root = next((root for root in (repo_root, config_home_root, home_root)
+                                       if is_under(resolved, root)), repo_root)
+            add(_resolve_import(token, resolved.parent, home), depth + 1,
+                _label(resolved, home, repo), inherited_root)
 
     for path in instruction_paths(project_root, cwd, home, names, include_home):
-        add(path, 0)
+        resolved = path.resolve(strict=False)
+        root = next((anchor for anchor in (repo_root, config_home_root, home_root)
+                     if is_under(resolved, anchor)), repo_root)
+        add(resolved, 0, trust_root=root)
     return "\n\n".join(blocks)
 
 

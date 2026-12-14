@@ -85,9 +85,10 @@ class TestSanitizedEnv:
         set_passthrough(["openai_api_key"])
         assert sanitized_env(base=self.BASE)["OPENAI_API_KEY"] == "sk-1"
 
-    def test_extra_is_merged_unfiltered(self):
-        env = sanitized_env({"AGENT_TOKEN_FILE": "x"}, base=self.BASE)
-        assert env["AGENT_TOKEN_FILE"] == "x"
+    def test_extra_metadata_is_allowlisted_and_secret_shaped_extra_is_filtered(self):
+        env = sanitized_env({"AGENT_PROJECT_DIR": "project", "AGENT_TOKEN_FILE": "x"}, base=self.BASE)
+        assert env["AGENT_PROJECT_DIR"] == "project"
+        assert "AGENT_TOKEN_FILE" not in env
 
     def test_does_not_mutate_os_environ(self, monkeypatch):
         monkeypatch.setenv("LEAK_TEST_API_KEY", "v")
@@ -142,6 +143,9 @@ class TestHttpRequestIsClassifiedPerCall:
             return FakeResponse()
 
         monkeypatch.setattr(tools_module.requests, "request", fake_request)
+        monkeypatch.setattr(tools_module.socket, "getaddrinfo", lambda *a, **k: [
+            (2, 1, 6, "", ("93.184.216.34", 80))
+        ])
         return calls
 
     @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE", "OPTIONS", "post", " delete "])
@@ -168,6 +172,12 @@ class TestHttpRequestIsClassifiedPerCall:
 
     def test_post_needs_approval_and_is_refused_without_an_approver(self, agent, sent):
         agent.require_approval = True
+        result = agent._execute_tool_inner("http_request", {"method": "POST", "url": "http://x.test/"})
+        assert result.startswith("Blocked:") and "approv" in result
+        assert sent == []
+
+    def test_post_requires_approval_even_in_accept_edits_mode(self, agent, sent):
+        agent.require_approval = False
         result = agent._execute_tool_inner("http_request", {"method": "POST", "url": "http://x.test/"})
         assert result.startswith("Blocked:") and "approv" in result
         assert sent == []

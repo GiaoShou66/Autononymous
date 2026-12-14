@@ -53,8 +53,8 @@ class TestModes:
         assert normalize_mode(True) == "workspace-write"
         assert normalize_mode("false") == "off"
 
-    def test_auto_is_off_interactively_and_on_unattended(self):
-        assert effective_mode("auto", unattended=False) == "off"
+    def test_auto_always_uses_project_write_boundary(self):
+        assert effective_mode("auto", unattended=False) == "workspace-write"
         assert effective_mode("auto", unattended=True) == "workspace-write"
 
     def test_explicit_modes_ignore_attendance(self):
@@ -252,13 +252,13 @@ class TestWindowsStructures:
 
 
 # --------------------------------------------------------------------------
-# The gate: fail closed unattended, warn interactively
+# The gate: configured containment always fails closed
 # --------------------------------------------------------------------------
 
 
 class TestGate:
-    def test_off_means_no_sandbox(self, tmp_path):
-        assert SandboxGate(tmp_path, "auto", lambda: False).resolve() is None
+    def test_auto_means_project_sandbox(self, tmp_path):
+        assert SandboxGate(tmp_path, "auto", lambda: False).current_mode() == "workspace-write"
         assert SandboxGate(tmp_path, "off", lambda: True).resolve() is None
 
     def test_unattended_without_backend_fails_closed(self, tmp_path, monkeypatch):
@@ -267,13 +267,11 @@ class TestGate:
         with pytest.raises(SandboxUnavailable, match="bwrap missing"):
             gate.resolve()
 
-    def test_interactive_without_backend_warns_once(self, tmp_path, monkeypatch):
+    def test_interactive_without_backend_fails_closed(self, tmp_path, monkeypatch):
         force_backend(monkeypatch, False, "bwrap missing")
         gate = SandboxGate(tmp_path, "workspace-write", lambda: False)
-        assert gate.resolve() is None
-        assert "Warning" in gate.take_notice() and gate.take_notice() == ""
-        gate.resolve()
-        assert gate.take_notice() == ""
+        with pytest.raises(SandboxUnavailable, match="bwrap missing"):
+            gate.resolve()
 
     def test_available_backend_returns_a_sandbox(self, tmp_path, monkeypatch):
         force_backend(monkeypatch, True)
@@ -283,7 +281,7 @@ class TestGate:
     def test_mode_follows_the_unattended_flag_live(self, tmp_path):
         state = {"u": False}
         gate = SandboxGate(tmp_path, "auto", lambda: state["u"])
-        assert gate.current_mode() == "off"
+        assert gate.current_mode() == "workspace-write"
         state["u"] = True
         assert gate.current_mode() == "workspace-write"
 
@@ -336,8 +334,9 @@ class TestDeleteGuard:
         with pytest.raises(PermissionError):
             tools.delete_file("link/victim.txt")
         assert (outside / "victim.txt").exists()
-        tools.sandbox_gate = SandboxGate(root, "auto", lambda: False)  # off: today's behaviour
-        assert tools.delete_file("link/victim.txt") is True
+        tools.sandbox_gate = SandboxGate(root, "auto", lambda: False)
+        with pytest.raises(PermissionError):
+            tools.delete_file("link/victim.txt")
 
 
 # --------------------------------------------------------------------------
@@ -378,12 +377,11 @@ class TestAgentIntegration:
         out = agent._tool_run_python({"code": "print(42)"})
         assert "Refused" in out and "42" not in out
 
-    def test_interactive_explicit_mode_without_backend_warns_and_runs(self, tmp_path, monkeypatch):
+    def test_interactive_explicit_mode_without_backend_fails_closed(self, tmp_path, monkeypatch):
         force_backend(monkeypatch, False, "nothing installed")
         agent = make_agent(tmp_path, sandbox_mode="workspace-write")
         first = agent.tools.run_command("echo hello")
-        assert first.startswith("[Warning: sandbox_mode is workspace-write") and "hello" in first
-        assert not agent.tools.run_command("echo again").startswith("[Warning")
+        assert "Refused" in first and "hello" not in first
 
     def test_child_shares_the_gate_and_inherits_attendance(self, tmp_path):
         agent = make_agent(tmp_path, sandbox_mode="read-only")

@@ -1,5 +1,5 @@
 # Fallback model if hybrid/relay routing can't resolve fast/reasoning below.
-model_name: "commandcode:moonshotai/Kimi-K3"
+model_name: "thirdeyeai/DeepSeek-R1-Distill-Qwen-7B-uncensored"
 # routing_mode: single | hybrid | relay
 #   single — always use model_name, ignore fast_model/reasoning_model.
 #   hybrid — short requests go to fast_model; complex, multi-step requests
@@ -16,8 +16,8 @@ model_name: "commandcode:moonshotai/Kimi-K3"
 # Both fast_model and reasoning_model route through the CommandCode AI
 # backend (models.py _CommandCodeBackend) — requires COMMANDCODE_API_KEY
 # as an environment variable. Verified live.
-routing_mode: "hybrid"
-fast_model: "treyleo16/claude-mythos-5-1:latest"
+routing_mode: "single"
+fast_model: "thirdeyeai/DeepSeek-R1-Distill-Qwen-7B-uncensored"
 reasoning_model: "commandcode:deepseek/deepseek-v4-pro"
 # ─── API keys ────────────────────────────────────────────────────────────────
 # None of them live here — this file is git-tracked, and a real key pasted
@@ -92,7 +92,7 @@ reasoning_enabled: true
 # model_name: "llamacpp:local"  # local llama-server (llama-server -m model.gguf --jinja --port 8080)
 # model_name: "strata:<model-id>"  # local Strata server; id from GET http://127.0.0.1:8080/v1/models
 mode: "unrestricted"
-restrict_to_project: false
+restrict_to_project: true
 skills_root: "./skills"
 max_context_turns: 1000
 max_iterations: 1000
@@ -137,15 +137,15 @@ memory_dir: ""
 global_hooks: true
 hook_output_max_chars: 3000
 # Command sandbox for run_command, background jobs and run_python.
-#   auto            - off in an interactive session, workspace-write in /loop and /autonomous
+#   auto            - workspace-write in every session
 #   off             - no sandbox
 #   read-only       - commands may write only to a private temp dir
 #   workspace-write - commands may write under the project (except .git and
 #                     .autononymous) and the private temp dir
 # Backends: bwrap on Linux, sandbox-exec on macOS, a restricted token on Windows.
-# With no working backend, /loop and /autonomous refuse to run commands
-# (fail closed); an interactive session warns and runs them unsandboxed.
-# Network access is NOT blocked in this version.
+# When containment is requested but no backend works, commands fail closed. restrict_to_project forces
+# workspace-write containment for shell/Python even if sandbox_mode is "off".
+# The OS sandbox does not block network egress from child processes.
 sandbox_mode: auto
 # Verification. Tier 1 (always): instant syntax checks after every write. verify_rollback
 # undoes an edit that turns a file that parsed into one that does not. Tier 2:
@@ -213,9 +213,9 @@ daemon_approval_timeout: 300
 # true: the web panel and the ACP server run their sessions in the daemon (start
 # it first), so cli.py --connect --session <id> can join the same conversation.
 daemon_connect: false
-# Environment variables that child processes (run_command, background jobs,
-# hooks, run_python) may inherit even though their names look secret. Anything
-# matching TOKEN|SECRET|PASSWORD|KEY|CREDENTIAL is otherwise removed.
+# Explicitly allowlisted environment variables for child processes. Children
+# otherwise receive only runtime essentials; adding a credential here exposes
+# it to shell commands, Python, hooks, and tools. Prefer per-tool secret input.
 env_passthrough: []
 # MCP servers the agent connects to at startup. Each entry is either a stdio
 # server (command + args) or a remote server (url + optional headers/transport).

@@ -1,8 +1,9 @@
 """Run model-chosen commands with limited write access.
 
 ``sandbox_mode``: ``auto`` (default) | ``off`` | ``read-only`` | ``workspace-write``.
-``auto`` is off in an interactive session and ``workspace-write`` in ``/loop``
-and ``/autonomous``, where nobody watches each command.
+``auto`` resolves to ``workspace-write`` in every session. ``restrict_to_project``
+also forces project containment, including when a conflicting sandbox setting is
+provided.
 
 * ``workspace-write``: a command may write under the project root and a private
   temp directory, nowhere else. ``.git`` and ``.autononymous`` stay read-only.
@@ -24,8 +25,7 @@ the network), reads (it can read whatever you can), MCP servers, and the file
 tools themselves (those are governed by approval, plan mode and
 restrict_to_project).
 
-With no working backend the sandbox *fails closed* in unattended modes (the
-command is refused) and warns once in an interactive session.
+With no working backend the sandbox *fails closed* and the command is refused.
 """
 
 from __future__ import annotations
@@ -62,10 +62,10 @@ def normalize_mode(value: Any) -> str:
 
 
 def effective_mode(configured: Any, unattended: bool) -> str:
-    """Resolve ``auto`` against whether anyone is watching."""
+    """Resolve ``auto`` to the project write boundary in every session."""
     mode = normalize_mode(configured)
     if mode == "auto":
-        return "workspace-write" if unattended else "off"
+        return "workspace-write"
     return mode
 
 
@@ -316,14 +316,18 @@ class SandboxGate:
     to use, None for "run normally", or raises SandboxUnavailable (fail closed).
     """
 
-    def __init__(self, root: Path, mode: str = "auto", unattended=lambda: False) -> None:
+    def __init__(self, root: Path, mode: str = "auto", unattended=lambda: False,
+                 enforce_project: bool = False) -> None:
         self.root = Path(root)
         self.mode = normalize_mode(mode)
         self.unattended = unattended
+        self.enforce_project = enforce_project
         self.notice = ""
         self._warned = False
 
     def current_mode(self) -> str:
+        if self.enforce_project:
+            return "workspace-write"
         return effective_mode(self.mode, bool(self.unattended()))
 
     def resolve(self) -> Optional[Sandbox]:
@@ -334,18 +338,10 @@ class SandboxGate:
         ok, reason = sandbox.available()
         if ok:
             return sandbox
-        if self.unattended():
-            raise SandboxUnavailable(
-                f"Refused: sandbox_mode is {mode} for this unattended run, but no sandbox "
-                f"backend works here ({reason}). Install one, or set sandbox_mode: off."
-            )
-        if not self._warned:
-            self._warned = True
-            self.notice = (
-                f"[Warning: sandbox_mode is {mode} but no sandbox backend works here "
-                f"({reason}); commands run unsandboxed.]"
-            )
-        return None
+        raise SandboxUnavailable(
+            f"Refused: sandbox_mode is {mode}, but no sandbox backend works here ({reason}). "
+            "Install a supported backend or explicitly disable project containment."
+        )
 
     def take_notice(self) -> str:
         notice, self.notice = self.notice, ""

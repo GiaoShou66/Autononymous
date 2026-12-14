@@ -381,9 +381,8 @@ def build_agent(cwd: Path, mcp_servers: Dict[str, Dict[str, Any]]) -> Any:
     from skills import SkillRegistry
     from tools import ProjectTools
 
-    # Relative paths in config.yaml (e.g. the filesystem MCP server's ".")
-    # mean the project, as with start_cli; MCP servers start with this cwd.
-    os.chdir(cwd)
+    # Resolve session-local paths explicitly. The daemon/ACP process can host
+    # sessions for multiple roots, so changing its process-wide cwd is unsafe.
     # Always this install's config.yaml (and .env.local), never one that
     # happens to sit in the opened project: the editor opens projects without
     # asking, and a project's config could start arbitrary MCP commands.
@@ -397,6 +396,15 @@ def build_agent(cwd: Path, mcp_servers: Dict[str, Dict[str, Any]]) -> Any:
         return RemoteAgent.connect(cwd)
     servers = dict(cfg.mcp_servers)
     servers.update(mcp_servers)
+    for server_config in servers.values():
+        if not isinstance(server_config, dict):
+            continue
+        configured_cwd = server_config.get("cwd")
+        if configured_cwd:
+            candidate = Path(configured_cwd).expanduser()
+            server_config["cwd"] = str((cwd / candidate).resolve() if not candidate.is_absolute() else candidate.resolve())
+        else:
+            server_config["cwd"] = str(cwd.resolve())
     tools = ProjectTools(
         project_root=cfg.project_root,
         command_timeout=cfg.command_timeout,

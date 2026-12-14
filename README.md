@@ -466,7 +466,7 @@ valid JSON are reported back to the model instead of becoming `{}`.
 | `off` | anywhere you can |
 | `read-only` | a private temp dir only |
 | `workspace-write` | the project and a private temp dir; `.git` and `.autononymous` stay read-only |
-| `auto` (default) | `off` in an interactive session, `workspace-write` in `/loop` and `/autonomous` |
+| `auto` (default) | `workspace-write` in every session |
 
 The private temp dir is `~/.autononymous/sandbox-tmp/<hash>`; `TEMP`, `TMP` and `TMPDIR` point at it.
 
@@ -476,9 +476,18 @@ Backends, none of which are installed for you:
 - **Linux**: `bwrap` (bubblewrap, e.g. `apt install bubblewrap`): `/` bound read-only, project and temp writable, `--unshare-pid`.
 - **macOS**: `sandbox-exec` with a deny-by-default profile that allows writes only under the project and temp dir.
 
-If no backend works, `/loop` and `/autonomous` refuse to run commands (fail closed) and say why; an interactive session warns once and runs them unsandboxed. While the sandbox is on, deleting a file through a symlink or junction inside the project is refused.
+When containment is requested but no backend works, commands are refused (fail closed) rather than run unsandboxed. `restrict_to_project: true` forces workspace-write containment for shell and Python, even if `sandbox_mode` is set to `off`. While the sandbox is on, deleting a file through a symlink or junction inside the project is refused.
 
-Not covered yet: **network access is not blocked**, reads are not limited (a command can read anything you can), MCP servers and the agent's own file tools are not sandboxed (they are governed by approval, plan mode and `restrict_to_project`). On Windows, a project folder whose ACL grants write only through `OWNER RIGHTS` (what Python's `mkdir(mode=0o700)` creates) is not writable from the sandbox; normal folders inherit an ACE for your user and work.
+| Capability | Enforcement point |
+|------------|-------------------|
+| Agent file tools | `restrict_to_project`, tool metadata and per-call approval |
+| Shell / Python writes | OS sandbox (`sandbox_mode`); fails closed if unavailable |
+| Shell / Python reads and egress | Host permissions / network policy; not constrained by this sandbox |
+| HTTP tools | Public-address preflight, redirect revalidation, response byte cap; mutating methods require approval |
+| MCP tools | Explicit approval required for every call until effects are classified |
+| Desktop / GUI control | Tool-specific confirmation callback |
+
+Not covered yet: **network egress is not blocked** by the OS sandbox, and reads are not limited (a command can read anything you can). HTTP DNS checks run immediately before each request but do not pin the validated address into the transport connection; use an egress proxy or connection-pinning transport for a hard DNS-rebinding guarantee. MCP servers run outside the shell sandbox; external MCP calls now require an explicit approval callback. The agent's file tools use approval, plan mode and `restrict_to_project`. On Windows, a project folder whose ACL grants write only through `OWNER RIGHTS` (what Python's `mkdir(mode=0o700)` creates) is not writable from the sandbox; normal folders inherit an ACE for your user and work.
 
 ### Verification
 

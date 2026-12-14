@@ -15,17 +15,20 @@ import argparse
 import json
 import queue
 import re
+import secrets
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import anyio
 import uvicorn
 from starlette.applications import Starlette
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse, JSONResponse, RedirectResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from sse_starlette.sse import EventSourceResponse
@@ -64,6 +67,32 @@ ACTIONS_BY_TOOL = {
 
 class _Stopped(Exception):
     """Raised inside a streaming callback to unwind agent.ask() on /api/stop."""
+
+
+class LocalAuthGuard(BaseHTTPMiddleware):
+    """Loopback-only host, token and same-origin guard for every legacy route."""
+
+    async def dispatch(self, request: Request, call_next):
+        host = (request.url.hostname or "").lower().strip("[]")
+        if host not in {"localhost", "127.0.0.1", "::1"}:
+            return JSONResponse({"error": "Host is not allowed."}, status_code=403)
+        token = request.app.state.web_token
+        if request.url.path == "/" and request.method == "GET" and request.query_params.get("token"):
+            if secrets.compare_digest(request.query_params["token"], token):
+                response = RedirectResponse("/", status_code=302)
+                response.set_cookie("agent_web_token", token, httponly=True,
+                                    samesite="strict", secure=request.url.scheme == "https")
+                return response
+        supplied = request.headers.get("x-agent-token") or request.cookies.get("agent_web_token", "")
+        if not secrets.compare_digest(supplied, token):
+            return JSONResponse({"error": "Authentication required."}, status_code=401)
+        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            origin = request.headers.get("origin")
+            if origin:
+                parsed_origin = urlparse(origin)
+                if parsed_origin.hostname != host or parsed_origin.scheme not in {"http", "https"}:
+                    return JSONResponse({"error": "Cross-origin request rejected."}, status_code=403)
+        return await call_next(request)
 
 
 def _is_tool_protocol_message(content: str) -> bool:
@@ -576,7 +605,10 @@ def create_app(server: AgentServer) -> Starlette:
         # Mount last so /api/* and / still match the routes above.
         Mount("/", StaticFiles(directory=WEB_DIR), name="static"),
     ]
-    return Starlette(routes=routes)
+    app = Starlette(routes=routes)
+    app.state.web_token = secrets.token_urlsafe(32)
+    app.add_middleware(LocalAuthGuard)
+    return app
 
 
 def main() -> None:
@@ -600,7 +632,7 @@ def main() -> None:
     server = AgentServer(agent)
     app = create_app(server)
 
-    print(f"Agent web UI: http://{args.host}:{args.port}  (project: {agent.tools.project_root})")
+    print(f"Agent web UI: http://{args.host}:{args.port}/?token={app.state.web_token}  (project: {agent.tools.project_root})")
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 
