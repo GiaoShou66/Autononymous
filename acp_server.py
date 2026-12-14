@@ -123,7 +123,6 @@ MAX_INLINE_FILE = 100_000
 # Tool calls still running on worker threads when a turn ends get this long
 # to finish before they are reported as failed and their late updates dropped.
 DRAIN_SECONDS = 3.0
-INSTALL_DIR = Path(__file__).resolve().parent
 SESSION_START_CONTEXT = "[SessionStart hook context]"
 
 # JSON-RPC error codes.
@@ -372,7 +371,7 @@ class Session:
 def build_agent(cwd: Path, mcp_servers: Dict[str, Dict[str, Any]]) -> Any:
     """Build an Agent for `cwd` the way cli.py does, plus the editor's MCP servers."""
     from agent import Agent
-    from config import load_config
+    from config import load_config, resolve_config_path
     from core.trust import load_project_settings
     from hooks import HookManager
     from mcp_client import MCPClientManager
@@ -383,10 +382,11 @@ def build_agent(cwd: Path, mcp_servers: Dict[str, Dict[str, Any]]) -> Any:
 
     # Resolve session-local paths explicitly. The daemon/ACP process can host
     # sessions for multiple roots, so changing its process-wide cwd is unsafe.
-    # Always this install's config.yaml (and .env.local), never one that
+    # Always this install's config (resolve_config_path: $AI_AGENT_CONFIG, a
+    # source checkout's config.yaml, else ~/.autononymous), never one that
     # happens to sit in the opened project: the editor opens projects without
     # asking, and a project's config could start arbitrary MCP commands.
-    config_path = Path(os.environ.get("AI_AGENT_CONFIG") or INSTALL_DIR / "config.yaml")
+    config_path = resolve_config_path()
     cfg = load_config(config_path=config_path, project_root=cwd)
     if cfg.daemon_connect:
         # The session lives in the daemon; the editor's MCP servers are not

@@ -1709,7 +1709,7 @@ def main(
     # whose working directory can be anywhere — even a protected folder like
     # C:\Windows\System32, where the agent then fails trying to create
     # .agent_sessions/.agent_memory.json there. See webui.py's identical fix.
-    cfg_project_root = project_path.resolve() if project_path else Path(__file__).resolve().parent
+    cfg_project_root = project_path.resolve() if project_path else Path.cwd()
     cfg_skills_root = skills_path.resolve() if skills_path else None
     cfg = load_config(project_root=cfg_project_root, skills_root=cfg_skills_root)
 

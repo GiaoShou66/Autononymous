@@ -628,7 +628,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
 
-    project_path = args.project_path or Path(__file__).resolve().parent
+    project_path = args.project_path or Path.cwd()
     agent = build_agent(project_path)
     server = AgentServer(agent)
     app = create_app(server)

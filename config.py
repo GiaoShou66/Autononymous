@@ -201,14 +201,23 @@ def _load_dotenv_local(project_dir: Path) -> None:
 
 
 def resolve_config_path() -> Path:
-    """config.yaml in the working directory, else next to config.py."""
-    config_path = Path(DEFAULT_CONFIG_FILE)
-    if not config_path.is_file():
-        # Fallback to the directory where config.py is located
-        fallback_path = Path(__file__).parent.resolve() / DEFAULT_CONFIG_FILE
-        if fallback_path.is_file():
-            config_path = fallback_path
-    return config_path.resolve()
+    """$AI_AGENT_CONFIG, else config.yaml next to the code (a source checkout;
+    it is never packaged), else ~/.autononymous/config.yaml.
+
+    The last is returned even before it exists, so /config saves there rather
+    than into the install folder. A config.yaml in the working directory is
+    not read: in someone else's repo it would be that project's own file, and
+    a project's config could start arbitrary MCP commands.
+    """
+    explicit = os.environ.get("AI_AGENT_CONFIG", "").strip()
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    beside_code = Path(__file__).parent.resolve() / DEFAULT_CONFIG_FILE
+    if beside_code.is_file():
+        return beside_code
+    from core.trust import home_dir
+
+    return (home_dir() / DEFAULT_CONFIG_FILE).resolve()
 
 
 def load_config(
@@ -226,7 +235,12 @@ def load_config(
     if config_path is None:
         config_path = resolve_config_path()
 
-    _load_dotenv_local(config_path.parent if config_path.is_file() else Path(__file__).parent.resolve())
+    from core.trust import home_dir
+
+    # Keys next to the config file first, then the user's own; a variable that
+    # is already set (by either, or the real environment) is never replaced.
+    for folder in dict.fromkeys((Path(config_path).resolve().parent, home_dir().resolve())):
+        _load_dotenv_local(folder)
 
     yaml_cfg = _load_from_yaml(config_path)
 

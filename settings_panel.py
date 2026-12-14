@@ -172,6 +172,7 @@ def save_config_value(path: Path, key: str, value: Any) -> None:
     data = yaml.safe_load(updated) or {}
     if not isinstance(data, dict) or data.get(key) != value:
         raise ValueError(f"could not write {key} to {path.name} safely; edit it by hand")
+    path.parent.mkdir(parents=True, exist_ok=True)  # ~/.autononymous may not exist yet
     tmp = path.with_name(path.name + ".tmp")
     with open(tmp, "w", encoding="utf-8", newline="") as handle:
         handle.write(updated)
