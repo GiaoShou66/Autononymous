@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from agent import Agent
 from config import load_config
-from models import ModelClient
+from models import ModelClient, startup_model_hint
 from skills import SkillRegistry
 from tools import ProjectTools
 from memory import AgentMemory
@@ -1077,7 +1077,10 @@ def main():
     # Initialize agent
     print("\nInitializing agent...")
     initialize_agent()
-    
+    hint = startup_model_hint(ModelClient(model_name=_shared["model_name"]))
+    if hint:
+        print(f"\nWARNING: {hint}")
+
     # Start server
     print("\n" + "=" * 60)
     print("Server starting...")

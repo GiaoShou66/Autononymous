@@ -45,7 +45,7 @@ from agent import Agent
 from autonomous import AutonomousAgent, AutonomousConfig
 from config import load_config
 from memory import AgentMemory
-from models import ModelClient
+from models import ModelClient, startup_model_hint
 from core.trust import load_project_settings, prompt_trust
 from hooks import HookManager, settings_path
 from sessions import SessionStore
@@ -1921,6 +1921,9 @@ def main(
     model_client.ensure_installed()
     cfg.model_name = model_client.model_name
     cfg.routing_mode = model_client.routing_mode
+    model_hint = startup_model_hint(model_client)
+    if model_hint:
+        console.print(f"[yellow]{model_hint}[/yellow]")
 
     if not saved_sessions:
         save_active_session()
@@ -3065,6 +3068,9 @@ def main(
                     console.print("[dim]Installed: " + ", ".join(installed[:20]) + "[/dim]")
             except Exception as exc:
                 console.print(f"[red]Ollama not reachable[/red] at {base}: {exc}")
+            model_hint = startup_model_hint(agent.model) if isinstance(agent.model, ModelClient) else None
+            if model_hint:
+                console.print(f"[yellow]{model_hint}[/yellow]")
             console.print(f"MCP servers: {len(agent.mcp.status()) if agent.mcp else 0}")
             console.rule()
             continue

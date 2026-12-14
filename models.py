@@ -271,6 +271,30 @@ def _is_anthropic_model(model_name: str) -> bool:
 _WARNED_MISSING_MODELS: set[str] = set()
 
 
+def startup_model_hint(client: "ModelClient") -> str | None:
+    """First-run help when an Ollama model cannot answer: Ollama is down or has
+    no chat model. Covers both ways out, a local model or a hosted API."""
+    if not client._is_ollama_model(client.model_name):
+        return None
+    try:
+        installed = _OllamaBackend(model_name=client.model_name, base_url=client.base_url)._installed_models()
+    except Exception:
+        problem = f"Ollama is not reachable at {client.base_url}."
+    else:
+        if any("embed" not in name.lower() for name in installed):
+            return None
+        problem = "Ollama has no chat model installed."
+    from config import resolve_config_path
+    from core.trust import home_dir
+
+    return (
+        f"{problem} For a local model, install Ollama (https://ollama.com) and run "
+        f"`ollama pull {client.model_name}`. For a hosted API instead, put a key such as "
+        f"DEEPSEEK_API_KEY=... in {home_dir() / '.env.local'} and set "
+        f'model_name: "deepseek:deepseek-chat" in {resolve_config_path()}.'
+    )
+
+
 @dataclass
 class _OllamaBackend:
     model_name: str
