@@ -1220,6 +1220,13 @@ def _save_history(history_file: Path) -> None:
         pass
 
 
+# Built-in commands handled after the custom-command lookup in the REPL loop,
+# with the argument each one needs.
+TASK_COMMANDS = {
+    "continuous": "<task>", "iterate": "<task>", "autonomous": "<task>",
+    "stream": "<task>", "autocorrect": "<file>",
+}
+
 SLASH_COMMANDS = [
     "/agent", "/approve", "/attach", "/audio", "/auto-skills", "/autocorrect", "/autonomous",
     "/best", "/changes", "/clear", "/clear-skills", "/commit", "/compact", "/config", "/continuous", "/cost",
@@ -3375,6 +3382,11 @@ def main(
                 template = custom_commands[cmd_name]
                 message_to_send = template.replace("$ARGUMENTS", cmd_args)
                 console.print(f"[dim]Running custom command /{cmd_name}...[/dim]")
+            elif cmd_name in TASK_COMMANDS:
+                if " " not in stripped:
+                    console.print(f"[yellow]Usage: /{cmd_name} {TASK_COMMANDS[cmd_name]}[/yellow]")
+                    continue
+                message_to_send = stripped  # run by the autonomous handlers below
             else:
                 typed = stripped.split()[0]
                 suggestions = _suggest_commands(cmd_name, custom_commands)
