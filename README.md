@@ -10,7 +10,46 @@ compiler-checked writes, draft/critique/
 revise reflection, best-of-N sampling, and grep-based codebase search —
 see [Code-quality & reasoning features](#code-quality--reasoning-features).
 
-## Quick Start
+## Install
+
+Needs Python 3.10+ and either [Ollama](https://ollama.com) or an API key for a
+hosted model. Install with pipx or uv, which give the agent its own virtual
+environment (don't `pip install` it into a shared Python):
+
+```powershell
+pipx install git+https://github.com/GiaoShou66/my-agent
+# or: uv tool install git+https://github.com/GiaoShou66/my-agent
+```
+
+Then run it in the folder you want it to work on:
+
+| Command | Starts |
+|---------|--------|
+| `autononymous` | the terminal agent (same options as `cli.py`) |
+| `autononymous-web` | the browser web panel (open the tokenised URL it prints) |
+| `autononymous-daemon` | the [daemon](#daemon-daemonpy) that shares sessions between clients |
+| `autononymous-acp` | the [editor (ACP) server](#editor-integration-acp) |
+
+Your settings live in `~/.autononymous/` (`$AUTONOMOUS_HOME` moves it):
+`config.yaml` (start from [`config.example.yaml`](config.example.yaml); `/config`
+saves here; `AI_AGENT_CONFIG` points at another file) and `.env.local` for API
+keys, one `NAME=value` per line (see `.env.local.example`). A `config.yaml` in
+the folder you open is never read: it would be that project's own file.
+
+Pick a model:
+
+- **Local:** install Ollama and run `ollama pull qwen3:8b` (the default model).
+  If the configured model is missing, any installed Ollama chat model is used.
+- **Hosted API:** put `DEEPSEEK_API_KEY=...` in `~/.autononymous/.env.local` and
+  set `model_name: "deepseek:deepseek-chat"` in `~/.autononymous/config.yaml`
+  (other providers: [Model backends](#model-backends)).
+
+If neither is set up, the agent says so at startup and in `/doctor`.
+Upgrade with `pipx upgrade autononymous` (`uv tool upgrade autononymous`);
+remove with `pipx uninstall autononymous` (`uv tool uninstall autononymous`),
+and delete `~/.autononymous` to drop settings, trusted folders and checkpoints.
+
+## Quick Start (from a source checkout)
 
 ```powershell
 # 1. Create and activate a virtual environment
@@ -31,7 +70,9 @@ On macOS/Linux, use `start_cli.sh` / `start_web_panel.sh` (`chmod +x` them first
 `requirements.txt`, and reinstalls when a dependency is missing). Run it from
 any folder and the agent works on that folder; double-click it, or pass your
 own options, and it behaves like `cli.py` (`start_cli.bat -C C:\my\project`,
-`./start_cli.sh --model qwen3:8b`).
+`./start_cli.sh --model qwen3:8b`). To change settings, copy
+`config.example.yaml` to `config.yaml` next to `cli.py` (that copy is yours:
+it is git-ignored).
 
 **Don't double-click `cli.py` or `web\server.py` directly** — without a venv
 active they'll run under whatever Python is system-associated with `.py`
@@ -257,11 +298,13 @@ on complex turns.
 
 ### API keys — never in `config.yaml`
 
-`config.yaml` is git-tracked, so it has no `*_api_key` fields at all — a
-real key pasted into a git-tracked file stays in git history permanently
-even after the line is edited again. Every backend reads its key straight
-from the environment instead. Put keys in **`.env.local`** (same directory,
-already in `.gitignore`, loaded automatically on startup). `.env.local`
+`config.yaml` has no `*_api_key` fields at all — its template,
+`config.example.yaml`, is git-tracked, and a real key pasted into a
+git-tracked file stays in git history permanently even after the line is
+edited again. Every backend reads its key straight from the environment
+instead. Put keys in **`.env.local`** (next to the config file or in
+`~/.autononymous/`, already in `.gitignore`, loaded automatically on
+startup; a variable that is already set wins). `.env.local`
 isn't committed to the repo, so it doesn't exist until you create it — copy
 `.env.local.example` to `.env.local` and fill in only what you use:
 
@@ -525,7 +568,9 @@ With `memory_index: true`, memory is a `MEMORY.md` index in `<project>/.agent/me
 
 ## Configuration
 
-Everything lives in `config.yaml`. Key sections:
+Everything lives in `config.yaml`: `~/.autononymous/config.yaml` for an
+installed agent, or the `config.yaml` next to `cli.py` in a source checkout
+(`AI_AGENT_CONFIG` overrides both). Start from `config.example.yaml`. Key sections:
 
 - **Model & routing**: `model_name`, `routing_mode`, `fast_model`,
   `reasoning_model`, `reasoning_enabled`
@@ -563,7 +608,8 @@ Autononymous/
 ├── verify.py               # Syntax checks, tree-sitter parsing/outlines, edit rollback rule
 ├── reasoning.py             # Reflection loop + best-of-N
 ├── sft_export.py              # Saved sessions -> chat-SFT JSONL
-├── config.py / config.yaml / .env.local   # Configuration + secrets
+├── config.py / config.example.yaml / .env.local   # Configuration + secrets
+├── pyproject.toml           # Packaging: pipx/uv install, console scripts
 ├── tools.py                # File, git, shell, grep/outline tools
 ├── memory.py                # Persistent cross-session memory
 ├── sessions.py               # Save/resume conversations
