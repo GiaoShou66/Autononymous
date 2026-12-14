@@ -268,6 +268,9 @@ def _is_anthropic_model(model_name: str) -> bool:
 
 
 # Ollama backend
+_WARNED_MISSING_MODELS: set[str] = set()
+
+
 @dataclass
 class _OllamaBackend:
     model_name: str
@@ -321,7 +324,16 @@ class _OllamaBackend:
             if base.split("/")[-1] == configured_suffix:
                 return name
 
-        return self.model_name
+        # 3. Model was deleted (e.g. a restored session still names it): use an
+        # installed chat model instead of failing every request with a 404.
+        chat_models = [n for n in installed if "embed" not in n.lower()]
+        if not chat_models:
+            return self.model_name
+        fallback = chat_models[0]
+        if self.model_name not in _WARNED_MISSING_MODELS:
+            _WARNED_MISSING_MODELS.add(self.model_name)
+            print(f"Warning: Ollama model '{self.model_name}' is not installed; using '{fallback}' instead.")
+        return fallback
 
     def _truncate_messages(self, messages: List[Dict[str, Any]], max_chars: int = 60000) -> List[Dict[str, Any]]:
         """Truncate messages to fit within a character limit to prevent Ollama truncation errors."""
@@ -1760,6 +1772,20 @@ class ModelClient:
         if self.routing_mode.strip().lower() in {"hybrid", "relay"}:
             self.routing_mode = "single"
         self.last_routed_model = chosen
+
+    def ensure_installed(self) -> None:
+        """Switch to the local model a missing Ollama ``model_name`` resolves to.
+
+        A restored session can name a model the user since deleted; requests
+        already fall back (``_resolve_model_name``), and this makes the status
+        bar and the saved session name the model that actually answers.
+        """
+        if self.routing_mode.strip().lower() != "single" or not self._is_ollama_model(self.model_name):
+            return
+        backend = _OllamaBackend(model_name=self.model_name, base_url=self.base_url)
+        resolved = backend._resolve_model_name()
+        if resolved != self.model_name:
+            self.select_model(resolved)
 
     def chat(
         self,

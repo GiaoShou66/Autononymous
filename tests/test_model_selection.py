@@ -94,3 +94,40 @@ class TestRouteModel:
         client = make_client(routing_mode="hybrid", fast_model="f:fast",
                              reasoning_model="r:reason")
         assert client._route_model([{"role": "user", "content": "hi"}]) == "f:fast"
+
+
+class TestMissingOllamaModelFallback:
+    """A deleted Ollama model (e.g. named by a restored session) must not 404."""
+
+    def resolve(self, monkeypatch, name, installed):
+        import models
+        monkeypatch.setattr(models._OllamaBackend, "_installed_models", lambda self: installed)
+        return models._OllamaBackend(model_name=name)._resolve_model_name()
+
+    def test_deleted_model_falls_back_to_installed_chat_model(self, monkeypatch):
+        installed = ["nomic-embed-text:latest", "thirdeyeai/deepseek:latest"]
+        assert self.resolve(monkeypatch, "treyleo16/claude-mythos-5-1:latest", installed) == "thirdeyeai/deepseek:latest"
+
+    def test_installed_model_is_kept(self, monkeypatch):
+        installed = ["a/one:latest", "b/two:latest"]
+        assert self.resolve(monkeypatch, "b/two", installed) == "b/two:latest"
+
+    def test_only_embedding_models_keeps_name(self, monkeypatch):
+        assert self.resolve(monkeypatch, "gone:latest", ["nomic-embed-text:latest"]) == "gone:latest"
+
+class TestEnsureInstalled:
+    """The client's own model_name (status bar, saved session) follows the fallback."""
+
+    def test_switches_name_to_installed_model(self, monkeypatch):
+        import models
+        monkeypatch.setattr(models._OllamaBackend, "_installed_models", lambda self: ["x/real:latest"])
+        client = make_client(model_name="y/deleted:latest")
+        client.ensure_installed()
+        assert client.model_name == "x/real:latest"
+
+    def test_leaves_hosted_models_alone(self, monkeypatch):
+        import models
+        monkeypatch.setattr(models._OllamaBackend, "_installed_models", lambda self: ["x/real:latest"])
+        client = make_client(model_name="groq:llama-3.3-70b-versatile")
+        client.ensure_installed()
+        assert client.model_name == "groq:llama-3.3-70b-versatile"

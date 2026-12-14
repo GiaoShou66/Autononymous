@@ -1905,9 +1905,16 @@ def main(
         """
         nonlocal model_client
         model_client.select_model(model_name)
+        model_client.ensure_installed()
         cfg.model_name = model_client.model_name
         cfg.routing_mode = model_client.routing_mode
         agent.model = model_client
+
+    # A restored session (or config) may name a deleted Ollama model: show and
+    # save the installed model that will actually answer.
+    model_client.ensure_installed()
+    cfg.model_name = model_client.model_name
+    cfg.routing_mode = model_client.routing_mode
 
     if not saved_sessions:
         save_active_session()
