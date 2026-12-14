@@ -244,6 +244,13 @@ Set `model_name` in `config.yaml`:
 | Anthropic Claude | `claude-3-5-sonnet-20241022` | `ANTHROPIC_API_KEY` |
 | CommandCode AI (gateway to DeepSeek, Kimi, GPT, GLM, Qwen, Gemini, Grok, Mistral, ...) | `commandcode:deepseek/deepseek-v4-pro` | `COMMANDCODE_API_KEY` |
 | DeepSeek (direct) | `deepseek:deepseek-chat` or `deepseek:deepseek-reasoner` | `DEEPSEEK_API_KEY` |
+| Zhipu GLM (z.ai) | `glm:glm-4.6` | `ZAI_API_KEY` (or `ZHIPUAI_API_KEY`) |
+| MiniMax | `minimax:MiniMax-M2` | `MINIMAX_API_KEY` |
+| Qwen (Alibaba DashScope) | `dashscope:qwen-plus` | `DASHSCOPE_API_KEY` |
+| Kimi (Moonshot) | `kimi:kimi-k2-0905-preview` | `MOONSHOT_API_KEY` |
+| xAI Grok | `grok:grok-4` | `XAI_API_KEY` |
+| Meta Muse (Meta Model API, US-only preview) | `muse:muse-spark-1.1` | `META_API_KEY` |
+| Meta Llama API | `meta:Llama-4-Maverick-17B-128E-Instruct-FP8` | `LLAMA_API_KEY` |
 | OpenRouter (470+ models) | `openrouter:anthropic/claude-3.5-sonnet` | `OPENROUTER_API_KEY` |
 | [lmarena2api](https://github.com/deanxv/lmarena2api) (self-hosted, LMArena models) | `lmarena:claude-3-5-sonnet-20241022` | `LMARENA_API_KEY` |
 | Groq (free tier) | `groq:llama-3.3-70b-versatile` | `GROQ_API_KEY` |

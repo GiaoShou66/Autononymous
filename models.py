@@ -995,6 +995,44 @@ class _DeepSeekBackend(_ChatCompletionsBackend):
     label: str = "DeepSeek backend"
 
 
+# Chat/completions-compatible providers: prefix -> (label, international
+# base URL, key env vars). Keys only work in the region that issued them, so
+# <PREFIX>_BASE_URL (e.g. DASHSCOPE_BASE_URL) switches to the mainland-China
+# host. Qwen uses "dashscope:" because "qwen:7b" etc. are Ollama model names.
+_HOSTED_CHAT_APIS: Dict[str, tuple] = {
+    # China: https://open.bigmodel.cn/api/paas/v4
+    "glm": ("Zhipu GLM backend", "https://api.z.ai/api/paas/v4", ("ZAI_API_KEY", "ZHIPUAI_API_KEY")),
+    # China: https://api.minimaxi.com/v1
+    "minimax": ("MiniMax backend", "https://api.minimax.io/v1", ("MINIMAX_API_KEY",)),
+    # China: https://dashscope.aliyuncs.com/compatible-mode/v1
+    "dashscope": ("Qwen (DashScope) backend", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", ("DASHSCOPE_API_KEY",)),
+    # China: https://api.moonshot.cn/v1
+    "kimi": ("Kimi (Moonshot) backend", "https://api.moonshot.ai/v1", ("MOONSHOT_API_KEY",)),
+    "grok": ("xAI Grok backend", "https://api.x.ai/v1", ("XAI_API_KEY",)),
+    # Meta Model API (Muse Spark; US-only public preview as of 2026-07)
+    "muse": ("Meta Muse backend", "https://api.meta.ai/v1", ("META_API_KEY",)),
+    # Meta Llama API; /compat/v1 is its OpenAI-shaped route (plain /v1 differs)
+    "meta": ("Meta Llama API backend", "https://api.llama.com/compat/v1", ("LLAMA_API_KEY",)),
+}
+
+
+def _is_hosted_chat_model(model_name: str) -> bool:
+    """True for model names prefixed with a _HOSTED_CHAT_APIS key, e.g. "kimi:"."""
+    return ":" in model_name and model_name.split(":", 1)[0].lower() in _HOSTED_CHAT_APIS
+
+
+def _hosted_chat_backend(model_name: str, timeout: int) -> "_ChatCompletionsBackend":
+    prefix, real_name = model_name.split(":", 1)
+    label, base_url, key_envs = _HOSTED_CHAT_APIS[prefix.lower()]
+    return _ChatCompletionsBackend(
+        model_name=real_name,
+        base_url=os.getenv(f"{prefix.upper()}_BASE_URL", "").strip() or base_url,
+        api_key=next((os.getenv(env, "") for env in key_envs if os.getenv(env)), ""),
+        timeout=timeout,
+        label=label,
+    )
+
+
 def _is_lmarena_model(model_name: str) -> bool:
     """Return True if model_name starts with the 'lmarena:' prefix."""
     return model_name.lower().startswith("lmarena:")
@@ -1548,7 +1586,7 @@ class ModelClient:
             _is_lmarena_model, _is_groq_model, _is_cerebras_model, _is_mistral_model,
             _is_cohere_model, _is_pollinations_model, _is_gemini_model,
             _is_cloudflare_model, _is_ollama_cloud_model, _is_llamacpp_model,
-            _is_strata_model, _is_anthropic_model,
+            _is_strata_model, _is_anthropic_model, _is_hosted_chat_model,
         )
         return not any(is_other(name) for is_other in prefixed)
 
@@ -1731,6 +1769,8 @@ class ModelClient:
         if _is_deepseek_model(selected_model):
             real_name = selected_model.split(":", 1)[1] if ":" in selected_model else selected_model
             return _DeepSeekBackend(model_name=real_name, timeout=self.timeout)
+        if _is_hosted_chat_model(selected_model):
+            return _hosted_chat_backend(selected_model, self.timeout)
         if _is_lmarena_model(selected_model):
             real_name = selected_model.split(":", 1)[1] if ":" in selected_model else selected_model
             return _LMArenaBackend(model_name=real_name, timeout=self.timeout)
