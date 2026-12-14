@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autononymous"
+description = "A local AI coding agent: terminal CLI, web panel, daemon and editor (ACP) server."
+readme = "README.md"
+requires-python = ">=3.10"
+dynamic = ["version", "dependencies"]
+
+[project.scripts]
+autononymous = "autononymous:main_cli"
+autononymous-web = "autononymous:main_web"
+autononymous-daemon = "autononymous:main_daemon"
+autononymous-acp = "autononymous:main_acp"
+
+[tool.setuptools]
+# The repo root is the package: modules keep their bare names inside it
+# (see __init__.py), and nothing outside the listed packages is shipped.
+package-dir = { "autononymous" = "." }
+packages = ["autononymous", "autononymous.core", "autononymous.agentic", "autononymous.web"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+# Explicit allowlist: never config.yaml, .env*, agent state or *.bak backups.
+"autononymous" = ["skills/**/*.md"]
+"autononymous.web" = ["*.html", "*.js", "*.css"]
+
+[tool.setuptools.dynamic]
+version = { attr = "autononymous.__version__" }
+dependencies = { file = ["requirements.txt"] }
