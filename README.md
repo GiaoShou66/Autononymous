@@ -602,39 +602,58 @@ installed agent, or the `config.yaml` next to `cli.py` in a source checkout
 
 ```
 Autononymous/
-├── agent.py              # Core agent loop, tool dispatch, hooks/memory wiring
-├── cli.py                # Terminal REPL
-├── acp_server.py         # Agent Client Protocol server for editors (Zed, JetBrains, ...)
-├── daemon.py             # Shared-session daemon (core/daemon.py: JSON-RPC, HTTP/SSE, steering)
-├── webui.py               # Starlette web backend — currently broken, see above
+├── __init__.py                                  # Package entry: autononymous / -web / -daemon / -acp launchers
+├── cli.py                                       # Terminal REPL
+├── agent.py                                     # Core agent loop, tool dispatch, hooks/memory wiring
+├── models.py                                    # Model backends (Ollama, Anthropic, hosted APIs), hybrid routing
+├── acp_server.py                                # Agent Client Protocol server for editors (Zed, JetBrains, ...)
+├── daemon.py                                    # Shared-session daemon (wraps core/daemon.py)
+├── webui.py                                     # Starlette web backend — currently broken, see above
 ├── web/
-│   ├── server.py          # Flask web backend (start_web_panel.bat/.sh) — the working one
-│   ├── index.html, index.js, styles.css
-├── autonomous.py         # /continuous, /iterate, /autonomous, /stream, /autocorrect
-├── models.py              # Ollama / Anthropic / DeepSeek / OpenRouter / CommandCode / lmarena2api / custom backends, hybrid routing
-├── verify.py               # Syntax checks, tree-sitter parsing/outlines, edit rollback rule
-├── reasoning.py             # Reflection loop + best-of-N
-├── sft_export.py              # Saved sessions -> chat-SFT JSONL
-├── config.py / config.example.yaml / .env.local   # Configuration + secrets
-├── pyproject.toml           # Packaging: pipx/uv install, console scripts
-├── tools.py                # File, git, shell, grep/outline tools
-├── memory.py                # Persistent cross-session memory
-├── sessions.py               # Save/resume conversations
-├── hooks.py                   # PreToolUse/PostToolUse/UserPromptSubmit/Stop hooks
-├── skills.py                   # Claude-style SKILL.md loading
-├── media.py                     # Image/audio/video analysis
-├── mcp_client.py                 # MCP server connections
-├── diffutil.py                    # Shared diff computation
-├── core/sandbox.py, sandbox_win.py # Command sandbox (bwrap / sandbox-exec / Windows restricted token)
-├── core/subagents.py, worktree.py  # Background subagents, git worktree isolation
-├── core/tool_search.py             # BM25 tool discovery (search_tools / load_tools)
-├── core/headless.py                # cli.py -p: one prompt, text/json/stream-json, --json-schema
-├── core/remote.py                  # RemoteAgent + cli.py --connect client for the daemon
-├── core/rules.py                   # Instruction files, @imports, .agent/rules path rules
-├── core/lsp.py                     # Minimal LSP client for get_diagnostics
-├── skills/                         # Bundled skill definitions
-├── LICENSE                          # MIT
-└── requirements.txt
+│   ├── server.py                                # Flask web backend (start_web_panel.bat/.sh) — the working one
+│   └── index.html, index.js, styles.css
+├── core/
+│   ├── turn.py, context.py, tokens.py           # Turn lifecycle, context window, token estimate
+│   ├── tool_def.py, tools_registry.py           # Tool definitions and registry
+│   ├── tool_dispatcher.py, tool_handlers.py     # Tool routing and handlers
+│   ├── streaming_executor.py                    # Run read-only tools while the reply streams
+│   ├── permissions.py, trust.py                 # Tool permissions, trusted project folders
+│   ├── sandbox.py, sandbox_win.py, safe_env.py  # Command sandbox, scrubbed child env
+│   ├── edit_engine.py, checkpoints.py           # Exact-match edits, shadow-git checkpoints
+│   ├── loop_detection.py                        # Spot an agent going in circles
+│   ├── background.py                            # Background shell commands
+│   ├── subagents.py, worktree.py                # Background subagents, git worktree isolation
+│   ├── tool_search.py                           # BM25 tool discovery (search_tools / load_tools)
+│   ├── headless.py                              # cli.py -p: one prompt, text/json/stream-json
+│   ├── daemon.py, remote.py                     # Daemon (JSON-RPC, HTTP/SSE) and its client
+│   ├── rules.py                                 # Instruction files, @imports, .agent/rules
+│   ├── lsp.py                                   # Minimal LSP client for get_diagnostics
+│   └── exceptions.py, logger.py
+├── agentic/                                     # Technique library: reasoning, search, memory, training
+├── autonomous.py                                # /continuous, /iterate, /autonomous, /stream, /autocorrect
+├── reasoning.py                                 # Reflection loop + best-of-N
+├── verify.py                                    # Syntax checks, tree-sitter outlines, edit rollback
+├── tools.py                                     # File, git, shell, grep/outline tools
+├── memory.py                                    # Persistent cross-session memory
+├── sessions.py                                  # Save/resume conversations
+├── hooks.py                                     # PreToolUse/PostToolUse/UserPromptSubmit/Stop hooks
+├── skills.py                                    # Claude-style SKILL.md loading
+├── skills/                                      # Bundled skill definitions
+├── mcp_client.py                                # MCP server connections
+├── media.py                                     # Image/audio/video analysis
+├── data_analysis.py                             # CSV/TSV/JSON data profiler
+├── settings_panel.py                            # /config settings panel
+├── keybindings.py                               # Prompt keyboard shortcuts
+├── diffutil.py                                  # Shared diff computation
+├── sft_export.py                                # Saved sessions -> chat-SFT JSONL
+├── config.py                                    # Settings loading and defaults
+├── config.example.yaml                          # Settings template (copy to config.yaml)
+├── .env.local.example                           # API key template (copy to .env.local)
+├── pyproject.toml                               # Packaging: pipx/uv install, console scripts
+├── requirements.txt                             # Dependencies
+├── start_cli.bat/.sh, start_web_panel.bat/.sh   # Run from a source checkout
+├── docs/                                        # Audit notes, Claude Code techniques
+└── LICENSE                                      # MIT
 ```
 
 ## Troubleshooting
