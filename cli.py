@@ -1704,12 +1704,7 @@ def main(
                 agent.plan_mode = bool(data.get("plan_mode", False))
                 agent.require_approval = bool(data.get("require_approval", False))
                 stored_model = str(data.get("model_name") or "").strip()
-                if stored_model and not model and model_client.is_missing_local_model(stored_model):
-                    console.print(
-                        f"[yellow]This conversation was using {stored_model}, which isn't "
-                        f"installed in Ollama; staying on {model_client.model_name}.[/yellow]"
-                    )
-                elif stored_model and not model:
+                if stored_model and not model:
                     # Same collapse as set_active_model: a restored session
                     # must resume on the model it was using, not on whatever
                     # config.yaml's relay routing prefers today.
@@ -2337,15 +2332,6 @@ def main(
             selected_model = stripped.split(maxsplit=1)[1].strip()
             if not selected_model:
                 console.print("Use /model <name>.")
-                continue
-            if model_client.is_missing_local_model(selected_model):
-                installed = model_client.installed_local_models() or []
-                console.print(
-                    f"[yellow]{selected_model} isn't installed in Ollama. Run "
-                    f"`ollama pull {selected_model}` first, or pick an installed model:[/yellow]"
-                )
-                for name in installed:
-                    console.print(f"  /model {name}", markup=False)
                 continue
             set_active_model(selected_model)
             save_active_session()
