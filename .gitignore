@@ -3,6 +3,13 @@
 .env.local
 .env.*.local
 
+# Your own settings; config.example.yaml is the shared template
+config.yaml
+
+# Build output
+build/
+dist/
+
 # Python
 __pycache__/
 *.py[cod]

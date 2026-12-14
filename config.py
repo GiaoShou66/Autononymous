@@ -15,8 +15,8 @@ except ImportError:
     pass
 
 
-DEFAULT_MODEL_NAME = "cryptidbleh/gemma4-claude-opus-4.6:latest"
-DEFAULT_MODE = "unrestricted"
+DEFAULT_MODEL_NAME = "qwen3:8b"  # any installed Ollama model is used if this one is missing
+DEFAULT_MODE = "coding"
 DEFAULT_MAX_CONTEXT_TURNS = 1000
 DEFAULT_MAX_ITERATIONS = 1000
 DEFAULT_MAX_AUTO_SKILLS = 5

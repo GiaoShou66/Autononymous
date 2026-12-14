@@ -1,5 +1,5 @@
 # Fallback model if hybrid/relay routing can't resolve fast/reasoning below.
-model_name: "thirdeyeai/DeepSeek-R1-Distill-Qwen-7B-uncensored"
+model_name: "qwen3:8b"   # any installed Ollama model is used if this one is missing
 # routing_mode: single | hybrid | relay
 #   single — always use model_name, ignore fast_model/reasoning_model.
 #   hybrid — short requests go to fast_model; complex, multi-step requests
@@ -17,8 +17,8 @@ model_name: "thirdeyeai/DeepSeek-R1-Distill-Qwen-7B-uncensored"
 # backend (models.py _CommandCodeBackend) — requires COMMANDCODE_API_KEY
 # as an environment variable. Verified live.
 routing_mode: "single"
-fast_model: "thirdeyeai/DeepSeek-R1-Distill-Qwen-7B-uncensored"
-reasoning_model: "commandcode:deepseek/deepseek-v4-pro"
+fast_model: ""
+reasoning_model: ""
 # ─── API keys ────────────────────────────────────────────────────────────────
 # None of them live here — this file is git-tracked, and a real key pasted
 # into a git-tracked file stays in git history permanently even after the
@@ -72,8 +72,6 @@ loop_timeout_seconds: 3600          # 1 hour loop timeout
 # Enables Ollama's native internal reasoning pass for supported local models
 # such as gpt-oss. Set false if your selected model or Ollama version lacks it.
 reasoning_enabled: true
-# model_name: "treyleo16/claude-mythos-5-1"  # blob missing, needs re-pull
-# model_name: "gpt-oss:20b"                  # blob missing, needs re-pull
 # model_name: "claude-3-5-sonnet-20241022"  # Anthropic Claude (set ANTHROPIC_API_KEY)
 # No more OpenAI chat routing — "gpt-4o" etc. would silently fall through
 # to Ollama now. Use CommandCode AI instead for GPT-family access:
@@ -91,7 +89,7 @@ reasoning_enabled: true
 # model_name: "ollama-cloud:gpt-oss:120b-cloud"  # Ollama's own hosted inference (set OLLAMA_API_KEY)
 # model_name: "llamacpp:local"  # local llama-server (llama-server -m model.gguf --jinja --port 8080)
 # model_name: "strata:<model-id>"  # local Strata server; id from GET http://127.0.0.1:8080/v1/models
-mode: "unrestricted"
+mode: "coding"
 restrict_to_project: true
 skills_root: "./skills"
 max_context_turns: 1000
