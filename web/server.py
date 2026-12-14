@@ -342,7 +342,6 @@ def chat():
 
         return jsonify({
             'response': response,
-            'notices': agent.model.pop_model_switch_notices(),
             'mode': agent.mode,
             'timestamp': time.time(),
         })
@@ -460,8 +459,6 @@ def chat_stream():
                             on_ask_question=on_ask_question,
                             on_approval=on_approval,
                         )
-                    for notice in agent.model.pop_model_switch_notices():
-                        events.put({'type': 'notice', 'message': notice})
                     events.put({'type': 'done', 'reply': reply})
                 except Exception as exc:
                     events.put({'type': 'error', 'message': str(exc)})
@@ -493,8 +490,6 @@ def chat_stream():
                     elif kind == 'ask_question':
                         yield f"data: {json.dumps(item)}\n\n"
                     elif kind == 'approval':
-                        yield f"data: {json.dumps(item)}\n\n"
-                    elif kind == 'notice':
                         yield f"data: {json.dumps(item)}\n\n"
                     elif kind == 'done':
                         final_reply = item.get('reply') or ''
