@@ -1127,6 +1127,9 @@ def _ask_streaming(
 
 def _print_status_line(agent: Agent, cfg) -> None:
     """One-line footer shown right above the prompt: mode, model, tokens, flags."""
+    pop_notices = getattr(agent.model, "pop_model_switch_notices", None)
+    for notice in (pop_notices() if callable(pop_notices) else []):
+        console.print(f"[yellow]{notice}[/yellow]", highlight=False)
     flags = []
     if agent.plan_mode:
         flags.append("plan")

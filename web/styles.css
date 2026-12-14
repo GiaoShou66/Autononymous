@@ -1343,3 +1343,11 @@ body {
 ::-webkit-scrollbar-thumb:hover {
     background: var(--text-tertiary);
 }
+
+.model-switch-notice {
+    margin: 0 0 6px;
+    padding: 6px 10px;
+    border-left: 3px solid #d9a400;
+    background: rgba(217, 164, 0, 0.12);
+    font-size: 0.85em;
+}

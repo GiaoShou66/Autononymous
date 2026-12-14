@@ -1383,6 +1383,9 @@ class ModelClient:
     custom_model_url: str = ""
     custom_model_key: str = ""
     last_routed_model: str = field(default="", init=False)
+    # Filled when a deleted Ollama model is swapped out mid-session; the UI
+    # drains it with pop_model_switch_notices() to tell the user.
+    model_switch_notices: List[str] = field(default_factory=list, init=False)
 
     def _route_model(self, messages: List[Dict[str, Any]]) -> str:
         """
@@ -1458,6 +1461,60 @@ class ModelClient:
         content = str(response.get("content") or "").lower()
         return content.startswith("[ollama error]") and "model" in content and "not found" in content
 
+    def _replacement_for(self, missing: str) -> str:
+        """Pick what to use instead of a model Ollama no longer has: another
+        configured model that still works, else any installed model, else
+        "" when there is nothing to switch to."""
+        installed = self.installed_local_models() or []
+        for candidate in (self.model_name, self.fast_model, self.reasoning_model):
+            candidate = (candidate or "").strip()
+            if not candidate or candidate == missing:
+                continue
+            if not isinstance(self._get_backend(candidate), _OllamaBackend):
+                if not installed:
+                    return candidate
+                continue
+            if not self.is_missing_local_model(candidate):
+                return candidate
+        return installed[0] if installed else ""
+
+    def _switch_away_from(self, missing: str, replacement: str) -> None:
+        """Rewrite every setting that named the deleted model, so later turns
+        (and a saved session's model_name) never try it again."""
+        for slot in ("model_name", "fast_model", "reasoning_model"):
+            if (getattr(self, slot) or "").strip() == missing:
+                setattr(self, slot, replacement)
+        self.model_switch_notices.append(
+            f"{missing} isn't installed in Ollama anymore; switched to {replacement}."
+        )
+
+    def _call(
+        self,
+        model: str,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]] | None = None,
+        on_delta: Callable[[str], None] | None = None,
+        on_tool_call_ready: Callable[[Dict[str, Any]], None] | None = None,
+    ) -> Dict[str, Any]:
+        """Call ``model``; if Ollama reports it missing, switch to a model
+        that exists and retry once."""
+        backend = self._get_backend(model)
+        response = backend.chat(messages, tools=tools, on_delta=on_delta, on_tool_call_ready=on_tool_call_ready)
+        if not (isinstance(backend, _OllamaBackend) and self._is_missing_model_error(response)):
+            return response
+        replacement = self._replacement_for(model)
+        if not replacement:
+            return response
+        self._switch_away_from(model, replacement)
+        self.last_routed_model = replacement
+        return self._get_backend(replacement).chat(
+            messages, tools=tools, on_delta=on_delta, on_tool_call_ready=on_tool_call_ready
+        )
+
+    def pop_model_switch_notices(self) -> List[str]:
+        notices, self.model_switch_notices = self.model_switch_notices, []
+        return notices
+
     def _chat_routed(
         self,
         messages: List[Dict[str, Any]],
@@ -1466,18 +1523,7 @@ class ModelClient:
         on_tool_call_ready: Callable[[Dict[str, Any]], None] | None = None,
     ) -> Dict[str, Any]:
         selected_model = self._route_model(messages)
-        backend = self._get_backend(selected_model)
-        response = backend.chat(messages, tools=tools, on_delta=on_delta, on_tool_call_ready=on_tool_call_ready)
-        if (
-            selected_model != self.model_name
-            and isinstance(backend, _OllamaBackend)
-            and self._is_missing_model_error(response)
-        ):
-            self.last_routed_model = self.model_name
-            response = self._get_backend(self.model_name).chat(
-                messages, tools=tools, on_delta=on_delta, on_tool_call_ready=on_tool_call_ready
-            )
-        return response
+        return self._call(selected_model, messages, tools, on_delta, on_tool_call_ready)
 
     def _chat_relay(
         self,
@@ -1500,22 +1546,12 @@ class ModelClient:
         if selected_model != reasoning_model or not reasoning_model:
             # Simple turn (or no reasoning model configured) -> behaves
             # exactly like hybrid mode's non-complex path.
-            backend = self._get_backend(selected_model)
-            response = backend.chat(messages, tools=tools, on_delta=on_delta, on_tool_call_ready=on_tool_call_ready)
-            if (
-                selected_model != self.model_name
-                and isinstance(backend, _OllamaBackend)
-                and self._is_missing_model_error(response)
-            ):
-                self.last_routed_model = self.model_name
-                response = self._get_backend(self.model_name).chat(
-                    messages, tools=tools, on_delta=on_delta, on_tool_call_ready=on_tool_call_ready
-                )
-            return response
+            return self._call(selected_model, messages, tools, on_delta, on_tool_call_ready)
 
-        reasoning_backend = self._get_backend(reasoning_model)
-        draft = reasoning_backend.chat(messages, tools=None, on_delta=None)
+        draft = self._call(reasoning_model, messages)
         draft_text = (draft.get("content") or "").strip()
+        if self._is_missing_model_error(draft):
+            draft_text = ""
 
         fast_model = self.fast_model.strip() or self.model_name
         augmented = list(messages)
@@ -1531,18 +1567,7 @@ class ModelClient:
             })
 
         self.last_routed_model = fast_model
-        fast_backend = self._get_backend(fast_model)
-        response = fast_backend.chat(augmented, tools=tools, on_delta=on_delta, on_tool_call_ready=on_tool_call_ready)
-        if (
-            fast_model != self.model_name
-            and isinstance(fast_backend, _OllamaBackend)
-            and self._is_missing_model_error(response)
-        ):
-            self.last_routed_model = self.model_name
-            response = self._get_backend(self.model_name).chat(
-                augmented, tools=tools, on_delta=on_delta, on_tool_call_ready=on_tool_call_ready
-            )
-        return response
+        return self._call(fast_model, augmented, tools, on_delta, on_tool_call_ready)
 
     def _get_backend(self, model_name: str | None = None):
         selected_model = model_name or self.model_name

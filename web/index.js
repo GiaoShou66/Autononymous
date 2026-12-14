@@ -797,6 +797,11 @@ async function sendToAPIStreaming(message, typingEl) {
                             // The stream stays open and resumes once
                             // /api/chat/approve is posted; a timeout denies.
                             renderApproval(data);
+                        } else if (data.type === 'notice') {
+                            const note = document.createElement('div');
+                            note.className = 'model-switch-notice';
+                            note.textContent = data.message;
+                            contentEl.parentNode.insertBefore(note, contentEl);
                         } else if (data.type === 'end') {
                             // Streaming complete
                             break;
