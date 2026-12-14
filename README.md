@@ -12,7 +12,7 @@ see [Code-quality & reasoning features](#code-quality--reasoning-features).
 
 ## Install
 
-Needs Python 3.10+ and either [Ollama](https://ollama.com) or an API key for a
+Needs Python 3.11+ and either [Ollama](https://ollama.com) or an API key for a
 hosted model. Install with pipx or uv, which give the agent its own virtual
 environment (don't `pip install` it into a shared Python):
 

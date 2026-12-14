@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "autononymous"
 description = "A local AI coding agent: terminal CLI, web panel, daemon and editor (ACP) server."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"  # starlette/sse-starlette in requirements.txt need 3.11
 dynamic = ["version", "dependencies"]
 
 [project.scripts]
