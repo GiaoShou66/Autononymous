@@ -652,7 +652,7 @@ Autononymous/
 ├── pyproject.toml                               # Packaging: pipx/uv install, console scripts
 ├── requirements.txt                             # Dependencies
 ├── start_cli.bat/.sh, start_web_panel.bat/.sh   # Run from a source checkout
-├── docs/                                        # Audit notes, Claude Code techniques
+├── docs/                                        # Audit notes
 └── LICENSE                                      # MIT
 ```
 
