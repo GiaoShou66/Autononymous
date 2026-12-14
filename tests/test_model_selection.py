@@ -131,3 +131,11 @@ class TestEnsureInstalled:
         client = make_client(model_name="groq:llama-3.3-70b-versatile")
         client.ensure_installed()
         assert client.model_name == "groq:llama-3.3-70b-versatile"
+
+    def test_select_model_switches_away_from_deleted_model(self, monkeypatch):
+        # Every client (CLI, web UI, ACP, daemon) restores sessions and switches models via select_model.
+        import models
+        monkeypatch.setattr(models._OllamaBackend, "_installed_models", lambda self: ["x/real:latest"])
+        client = make_client(routing_mode="relay", fast_model="f:fast")
+        client.select_model("y/deleted:latest")
+        assert (client.model_name, client.routing_mode, client.last_routed_model) == ("x/real:latest", "single", "x/real:latest")

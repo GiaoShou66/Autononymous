@@ -17,6 +17,14 @@ if str(ROOT) not in sys.path:
 import pytest  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _no_real_ollama_models(monkeypatch):
+    """Model selection checks Ollama's installed list; the user's real models must not leak into tests."""
+    import models
+
+    monkeypatch.setattr(models._OllamaBackend, "_installed_models", lambda self: [])
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _isolated_autonomous_home(tmp_path_factory):
     """Keep trusted-folder and checkpoint state out of the real ~/.autononymous."""

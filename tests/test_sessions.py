@@ -33,6 +33,9 @@ def server(monkeypatch):
         def select_model(self, name):
             self.model_name = name
 
+        def ensure_installed(self):
+            pass
+
         def list_available_models(self):
             return ["stub:model"]
 

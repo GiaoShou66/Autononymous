@@ -1905,7 +1905,6 @@ def main(
         """
         nonlocal model_client
         model_client.select_model(model_name)
-        model_client.ensure_installed()
         cfg.model_name = model_client.model_name
         cfg.routing_mode = model_client.routing_mode
         agent.model = model_client

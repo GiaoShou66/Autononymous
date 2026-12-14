@@ -201,14 +201,16 @@ def _new_agent() -> Agent:
 
 
 def _build_agent() -> Agent:
+    model = ModelClient(
+        model_name=_shared["model_name"],
+        routing_mode=_shared["routing_mode"],
+        fast_model=_shared["fast_model"],
+        reasoning_model=_shared["reasoning_model"],
+        context_window_override=getattr(cfg, "context_window", 0),
+    )
+    model.ensure_installed()  # config may name a deleted Ollama model
     return Agent(
-        model=ModelClient(
-            model_name=_shared["model_name"],
-            routing_mode=_shared["routing_mode"],
-            fast_model=_shared["fast_model"],
-            reasoning_model=_shared["reasoning_model"],
-            context_window_override=getattr(cfg, "context_window", 0),
-        ),
+        model=model,
         tools=_shared["tools"],
         skills=_shared["skills"],
         mode=_shared["mode"],

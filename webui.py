@@ -137,6 +137,7 @@ def build_agent(project_path: Optional[Path]) -> Agent:
         reasoning_model=cfg.reasoning_model,
         context_window_override=cfg.context_window,
     )
+    model_client.ensure_installed()  # config may name a deleted Ollama model
     skill_registry = SkillRegistry(cfg.skills_root)
     memory_path = cfg.memory_path or (cfg.project_root / ".agent_memory.json")
     agent_memory = AgentMemory.load(memory_path, max_lessons=cfg.memory_max_lessons)

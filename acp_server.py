@@ -420,6 +420,7 @@ def build_agent(cwd: Path, mcp_servers: Dict[str, Dict[str, Any]]) -> Any:
         reasoning_model=cfg.reasoning_model,
         context_window_override=cfg.context_window,
     )
+    model_client.ensure_installed()  # config may name a deleted Ollama model
     memory_path = cfg.memory_path or (cfg.project_root / ".agent_memory.json")
     # The editor opens projects without asking, so a project's hooks must not
     # run until the user trusts the folder. Declined hooks are kept on the agent

@@ -1772,6 +1772,7 @@ class ModelClient:
         if self.routing_mode.strip().lower() in {"hybrid", "relay"}:
             self.routing_mode = "single"
         self.last_routed_model = chosen
+        self.ensure_installed()
 
     def ensure_installed(self) -> None:
         """Switch to the local model a missing Ollama ``model_name`` resolves to.
@@ -1785,7 +1786,7 @@ class ModelClient:
         backend = _OllamaBackend(model_name=self.model_name, base_url=self.base_url)
         resolved = backend._resolve_model_name()
         if resolved != self.model_name:
-            self.select_model(resolved)
+            self.model_name = self.last_routed_model = resolved
 
     def chat(
         self,
