@@ -1628,6 +1628,28 @@ class ModelClient:
             self.routing_mode = "single"
         self.last_routed_model = chosen
 
+    def installed_local_models(self) -> List[str] | None:
+        """Models pulled into the local Ollama, or None if Ollama can't be reached."""
+        try:
+            return _OllamaBackend(model_name="list", base_url=self.base_url)._installed_models()
+        except Exception:
+            return None
+
+    def is_missing_local_model(self, model_name: str) -> bool:
+        """True only when ``model_name`` routes to local Ollama, Ollama is
+        reachable, and nothing installed matches it. Unreachable Ollama or a
+        non-Ollama backend returns False: we can't prove it's missing."""
+        name = (model_name or "").strip()
+        if not name:
+            return False
+        backend = self._get_backend(name)
+        if not isinstance(backend, _OllamaBackend):
+            return False
+        installed = self.installed_local_models()
+        if not installed:
+            return False
+        return backend._resolve_model_name() not in installed
+
     def chat(
         self,
         messages: List[Dict[str, Any]],
