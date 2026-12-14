@@ -34,3 +34,6 @@ venv/
 
 # Oversized tool results the agent spills to disk
 .agent_results/
+
+# Tests stay local
+/tests/
